@@ -3881,7 +3881,8 @@ pub(crate) fn infer_roots(
                 let soff = t.term(inst, soffset).unwrap_or(Term::Const(0));
                 if let Some(n) = t.undeclared_entry_sgpr(lo)
                     && let base = p.inputs.iter().find(|i| i.0 == Reg::S(n)).map(|i| i.1)
-                    && t.high_half_with(hi, None, &[lo, soff], base)
+                    && (t.high_half_with(hi, None, &[lo, soff], base)
+                        || base.is_some_and(|b| t.scc_carry(lo, hi, b)))
                 {
                     let e = heap_roles.entry(n).or_default();
                     e.0 |= res;
@@ -6376,6 +6377,34 @@ pub(crate) mod tests {
         let inf2 = infer_roots(&p2, &[], HwStage::Vs).unwrap();
         assert!(inf2.heaps.is_empty());
         assert_eq!(inf2.vertex_table, None);
+    }
+
+    #[test]
+    fn infer_roots_takes_a_heap_whose_offsets_carry_is_added_as_scc_source() {
+        // The title's mesh programs: `s_add_u32 lo, heap, offset`, `s_add_u32 hi, 0, src_scc`
+        // (G-buffer vertex program `6727d4b9c8c84c2f`, heap at user data 14 after one dword of
+        // root constants). s9 = Constants, s10 = the undeclared heap.
+        let words = |hi_const: u32| {
+            [
+                0x800C_090Au32,         // s_add_u32 s12, s10, s9
+                0x800D_FD00 | hi_const, // s_add_u32 s13, <0 or 1>, src_scc
+                0xF408_0406,
+                0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+                0xE030_2000,
+                0x8004_0400, // buffer_load_dword v4, v0, s[16:19], 0 idxen
+                S_ENDPGM,
+            ]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>()
+        };
+        let p = crate::ir::build(&words(0x80), false, 256).unwrap();
+        let inf = infer_roots(&p, &[param(Constants, 9, 1)], HwStage::Ps).unwrap();
+        assert_eq!(inf.heaps, [(10, ResourceHeap)]);
+        // A high half of 1 plus the carry is no 32-bit heap address.
+        let p = crate::ir::build(&words(0x81), false, 256).unwrap();
+        let inf = infer_roots(&p, &[param(Constants, 9, 1)], HwStage::Ps).unwrap();
+        assert!(inf.heaps.is_empty());
     }
 
     #[test]
