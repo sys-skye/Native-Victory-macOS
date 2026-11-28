@@ -602,6 +602,8 @@ type UniformBit = (Bool, bool, Vec<(Atom, bool)>);
 
 /// What a value holding a lane mask read as a number stops with.
 const LANE_MASK: Why = "a lane mask read as data";
+/// A barycentric (`v0`/`v1` of a pixel program) read as a value.
+const BARYCENTRIC: Why = "barycentrics read directly";
 /// A lockstep lane-mask join one of whose edges' numbers the translation could not make
 /// ([`Lower::next_pending_mask`]).
 const NUMBER_JOIN: Why = "a lane-mask join whose number an edge could not make";
@@ -2347,7 +2349,7 @@ impl<'a> Lower<'a> {
                     None => Val::Missing("a vertex input the signature lacks"),
                 };
             }
-            Input::Barycentric { .. } => return Val::Missing("barycentrics read directly"),
+            Input::Barycentric { .. } => return Val::Missing(BARYCENTRIC),
             Input::PrimitiveId => return Val::Missing("the primitive id"),
             // The console code tests it against 0 (`v_cmp_ne_u32`), as the
             // host's value can be.
@@ -9715,6 +9717,8 @@ impl<'a> Lower<'a> {
                         Err(_) if name == "v_fma_mixhi_f16" && self.low16.contains_key(&o) => {
                             self.low16[&o]
                         }
+                        // A barycentric's kept half is no value (`keeps_half`).
+                        Err(BARYCENTRIC) if Self::keeps_half(inst, o) => self.s.m.i32(0),
                         // Otherwise the kept half stays unknown, the written one is known.
                         Err(w) if guard.is_none() => {
                             unknown = Some(w);
@@ -15623,6 +15627,23 @@ impl<'a> Lower<'a> {
         live
     }
 
+    /// Whether `inst` is a `v_fma_mixlo_f16`/`v_fma_mixhi_f16` keeping half of `v`, the old
+    /// value of its destination, and reading it no other way. The kept half of a barycentric is
+    /// no value a program means: the title's pixel programs pack an f16 into `v0` with `mixlo`
+    /// and export the pair (`exp mrt2 v0, v0, ... compr`), the high half whatever the register
+    /// held, a barycentric on some paths. Such a half reads 0, as lanes a guarded write leaves
+    /// keep 0 where their value has no DXIL form (`write_placed`).
+    fn keeps_half(inst: &Inst, v: Value) -> bool {
+        if !matches!(inst.name(), "v_fma_mixlo_f16" | "v_fma_mixhi_f16") {
+            return false;
+        }
+        let Fields::Valu(f) = &inst.fields else { return false };
+        let Some(Operand::Vector { reg, .. }) = f.dst else { return false };
+        inst.read(Reg::V(reg)) == Some(v)
+            && inst.reads.iter().all(|r| r.1 != v || r.0 == Reg::V(reg))
+            && !f.src.iter().any(|o| matches!(o, Operand::Vector { reg: r, .. } if *r == reg))
+    }
+
     /// An unguarded indexed write replaces the incoming value before a
     /// consumer can observe it, either on this edge or in a counted loop.
     fn overwritten_movreld_edge(&self, b: usize, phi: &Phi, edge: usize) -> Option<()> {
@@ -15814,7 +15835,7 @@ impl<'a> Lower<'a> {
                     }
                     // An input an unguarded counted `v_movreld` loop overwrites
                     // before anything reads it (PR #457).
-                    (Some(Val::Missing("barycentrics read directly")), false)
+                    (Some(Val::Missing(BARYCENTRIC)), false)
                         if read && self.overwritten_movreld_edge(b, phi, n).is_some() =>
                     {
                         self.s.m.undef(self.s.t.i32)

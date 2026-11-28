@@ -3008,6 +3008,72 @@ fn a_mixhi_over_a_mixlo_over_a_first_interpolation_half_is_whole() {
     assert!(err.contains("the first half of an interpolation"), "{err}");
 }
 
+/// The title's G-buffer pixel programs pack an f16 into `v0` with `mixlo` and export the pair
+/// (`exp mrt2 v0, v0, ... compr`): the kept high half is whatever `v0` held, the barycentric on
+/// some paths. It reads 0, kept directly or through a join only the `mix` reads. The barycentric
+/// exported whole, or read by the `mix` as a source, stays refused.
+#[test]
+fn a_barycentrics_half_kept_by_a_mix_reads_zero() {
+    let ps_in = vec![PsInput {
+        usage: Usage::Generic,
+        row: 0,
+        mask: 1,
+        attr: 0,
+        flat: false,
+        fp16: false,
+        pack2: false,
+        row2: 0,
+    }];
+    let sig_in = vec![sig_el("TEXCOORD", 0, 0, 9, 0, Some(0), 4)];
+    let program = |middle: &[u32], mix: [u32; 2]| {
+        let mut w = vec![
+            0xBEFC_0300, // s_mov_b32 m0, s0
+            0xC810_0000, // v_interp_p1_f32 v4, v0, attr0.x
+            0xC811_0001, // v_interp_p2_f32 v4, v1, attr0.x
+        ];
+        w.extend_from_slice(middle);
+        w.extend(mix);
+        w.extend([
+            0x7E04_02FF, 0x3C00_3C00, // v_mov_b32 v2, 0x3c003c00
+            0xF800_1C0F, 0x0000_0200, // exp mrt0 v0, v0, v2, v2 done compr vm
+            0xBF81_0000, // s_endpgm
+        ]);
+        w
+    };
+    // v0 = 0 in the lanes where v4 < 0.5: a join of that and the barycentric.
+    let join = [
+        0x7C08_08F0, // v_cmp_gt_f32 vcc, 0.5, v4
+        0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+        0xBF88_0001, // s_cbranch_execz +1
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+    ];
+    let mixlo = [0xCC21_0000, 0x0201_E504]; // v_fma_mixlo_f16 v0, v4, 1.0, 0
+    let mixhi = [0xCC22_0000, 0x0201_E504]; // v_fma_mixhi_f16 v0, v4, 1.0, 0
+    let ps = |code: &[u32]| {
+        lower_ps(code, true, vec![], ps_in.clone(), 1 << 1, 0, sig_in.clone(), false)
+    };
+    for (what, middle, mix) in [
+        ("mixlo", &[][..], mixlo),
+        ("mixhi", &[], mixhi),
+        ("mixlo after a join", &join, mixlo),
+        ("mixhi after a join", &join, mixhi),
+    ] {
+        ps(&program(middle, mix)).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+    let nop = [0xBF80_0000; 2];
+    let srcs = [0xCC21_0000, 0x0201_E500]; // v_fma_mixlo_f16 v0, v0, 1.0, 0
+    for (what, middle, mix) in
+        [("no mix", &[][..], nop), ("no mix after a join", &join, nop), ("v0 a source", &[], srcs)]
+    {
+        let err = ps(&program(middle, mix)).err().map(|e| e.to_string());
+        assert!(
+            err.as_deref().is_some_and(|e| e.contains("barycentrics read directly")),
+            "{what}: {err:?}"
+        );
+    }
+}
+
 /// A WaveActiveProduct butterfly, followed by an optional step before restoring EXEC.
 fn whole_wave_product(step: &[u32]) -> Result<super::HostShader, ShaderError> {
     use crate::native::tests::{fspx, fspx_resource};

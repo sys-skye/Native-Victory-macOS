@@ -501,6 +501,19 @@ Each of the 91 has `mix` pairs. `mesh_tests::a_half_kept_by_mixlo_and_replaced_b
 (`victory-gpu`) draws the shape on Metal in both orders: a pixel program that interpolates with
 `v0`/`v1` and then packs (1.0, 0.5) into `v1` draws (1.0, 0.5, 1.0, 1.0).
 
+A barycentric's kept half reads 0 (29 November). The title's G-buffer pixel programs pack an f16
+into `v0` with `v_fma_mixlo_f16` and export it with whatever the high half holds
+(`exp mrt2 v0, v0, v27, v27 compr`; `mrt3 v1, v1` in one): on some paths `v0` still holds the
+barycentric there, which no program can mean as an output. It is an output component the source
+left undefined, filled by the console compiler with what the register held. So a `mix` that keeps
+half of a barycentric, and reads the register no other way, keeps 0 (`Lower::keeps_half`), as
+lanes a guarded write leaves keep 0 where their value has no DXIL form. A barycentric exported
+whole, or read by the `mix` as a source, stays refused. In run 62 all 13 pixel programs refused
+as "barycentrics read directly" have this shape. All translate now, among them the pixel halves
+of `01746d86` and `1a4c631b` (3,596 and 3,069 dropped draws over the run). Test:
+`gfx_refusal_tests::a_barycentrics_half_kept_by_a_mix_reads_zero` (`mixlo` and `mixhi`, directly
+and after a join, with the negatives).
+
 ## LDS instructions addressed by M0
 
 `ds_append`, `ds_consume`, `ds_read_addtid_b32` and `ds_write_addtid_b32` have no address
