@@ -2736,6 +2736,13 @@ impl<'a> Lower<'a> {
             self.vals.insert(v, any);
             return Ok(any);
         }
+        // SCC no form gives, read where its own branch decides it: the console compiler saves it
+        // there (`s_mov_b32 s27, src_scc` at an `s_cbranch_scc0` target, whose SCC is 0).
+        if let Some(Val::Missing(_)) = found
+            && let Some(k) = self.scc_on_edge(v)
+        {
+            return Ok(Val::Bit(self.s.m.bool(k)));
+        }
         if let Some(Val::Missing(w)) = found {
             return Err(w);
         }
@@ -2745,6 +2752,28 @@ impl<'a> Lower<'a> {
             return Ok(val);
         }
         Err("a value defined after its use")
+    }
+
+    /// SCC value `v` in the IR block being lowered, when that block's one way in is a branch on
+    /// `v` (`s_cbranch_scc0` or `s_cbranch_scc1`): what the branch says it is on that edge.
+    fn scc_on_edge(&self, v: Value) -> Option<bool> {
+        let p = self.x.p;
+        let b = self.cur_ir;
+        let [q] = p.blocks[b].preds[..] else { return None };
+        let Exit::Branch { taken, not_taken } = p.blocks[q].exit else { return None };
+        if taken == not_taken {
+            return None;
+        }
+        let last = p.blocks[q].insts.last()?;
+        if last.read(Reg::Scc) != Some(v) {
+            return None;
+        }
+        let scc1 = match last.name() {
+            "s_cbranch_scc1" => true,
+            "s_cbranch_scc0" => false,
+            _ => return None,
+        };
+        Some(if b == taken { scc1 } else { !scc1 })
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {

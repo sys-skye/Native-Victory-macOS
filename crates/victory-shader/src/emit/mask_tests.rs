@@ -540,69 +540,145 @@ fn wqm_bitset_bfm_brev_quadmask_and_saveexec_masks_lower_as_data() {
     }
 }
 
+/// A pixel program of `body` between a prelude (v1 = 0, v2 = the lane) and an export of v1,
+/// lowered for a wave32 host.
+fn pixel(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    let mut words = vec![
+        0x7E02_0280, // v_mov_b32_e32 v1, 0
+        0xD765_0002,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v2, -1, 0
+    ];
+    words.extend_from_slice(body);
+    words.extend([
+        0xF800_180F,
+        0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+        0xBF81_0000, // s_endpgm
+    ]);
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: true,
+        vgprs: 256,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, true, 256).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![super::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0xF,
+            half: false,
+        }],
+        prims: vec![],
+        mesh_stride: 0,
+        atomic_locks: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: true,
+        zero_copy_memory: false,
+        rect_list: false,
+        copy_params: [0; 32],
+        view_marks: false,
+    })
+}
+
+/// A mesh program of `body` (wave64, wave32 host) between a prelude (v1 = 0, v2 = the lane) and
+/// exports of a primitive and of v1 as the position. Masks of a mesh program have no data form
+/// (`MaskData::None`), unlike those of a pixel program.
+fn mesh(body: &[u32]) -> Result<Lowered, crate::ShaderError> {
+    use crate::native::MeshIo;
+    let mut words = vec![
+        0x7E02_0280, // v_mov_b32_e32 v1, 0
+        0xD765_0002,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v2, -1, 0
+    ];
+    words.extend_from_slice(body);
+    words.extend([
+        0x7E12_02FF,
+        0x0020_0400, // v_mov_b32 v9, 0x200400 (corners 0, 1, 2)
+        0xF800_0941,
+        0x0000_0009, // exp prim v9, off, off, off done
+        0xF800_08CF,
+        0x0101_0101, // exp pos0 v1, v1, v1, v1 done
+        0xBF81_0000, // s_endpgm
+    ]);
+    let native = NativeProgram {
+        stage: HwStage::Ms,
+        wave64: true,
+        vgprs: 256,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ms(MeshIo {
+            outputs: vec![],
+            clip_cntl: 0,
+            threads: 64,
+            max_vertices: 64,
+            max_primitives: 64,
+            topology: 2,
+            lds_bytes: 0,
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, true, 256)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![super::container::SigElement {
+            name: "SV_Position".into(),
+            index: 0,
+            kind: 3,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        }],
+        prims: vec![],
+        mesh_stride: 32,
+        atomic_locks: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: true,
+        zero_copy_memory: false,
+        rect_list: false,
+        copy_params: [0; 32],
+        view_marks: false,
+    })
+}
+
 #[test]
 fn pixel_and_other_width_mask_number_negatives_stay_refused() {
-    let pixel = |body: &[u32]| -> Result<Lowered, crate::ShaderError> {
-        let mut words = vec![
-            0x7E02_0280, // v_mov_b32_e32 v1, 0
-            0xD765_0002,
-            0x0001_00C1, // v_mbcnt_lo_u32_b32 v2, -1, 0
-        ];
-        words.extend_from_slice(body);
-        words.extend([
-            0xF800_180F,
-            0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
-            0xBF81_0000, // s_endpgm
-        ]);
-        let native = NativeProgram {
-            stage: HwStage::Ps,
-            wave64: true,
-            vgprs: 256,
-            layout: vec![],
-            used: vec![],
-            io: StageIo::Ps {
-                inputs: vec![],
-                input_addr: 0,
-                db_shader_control: 0,
-                patches: vec![],
-            },
-            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, true, 256).unwrap();
-        let st = structure::structure(&p).unwrap();
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-        let io = io::raise(&p, &native).unwrap();
-        lower::lower(&Parts {
-            native: &native,
-            p: &p,
-            st: &st,
-            io: &io,
-            res: &res,
-            inputs: vec![],
-            outputs: vec![super::container::SigElement {
-                name: "SV_Target".into(),
-                index: 0,
-                kind: 16,
-                comp: 9,
-                interp: 0,
-                row: Some(0),
-                col: 0,
-                cols: 4,
-                usage: 0xF,
-                half: false,
-            }],
-            prims: vec![],
-            mesh_stride: 0,
-            atomic_locks: false,
-            bias_as_gradients: false,
-            narrow_waves: false,
-            wave32_host: true,
-            zero_copy_memory: false,
-            rect_list: false,
-            copy_params: [0; 32],
-            view_marks: false,
-        })
-    };
 
     for (label, body, expected) in [
         (
@@ -894,4 +970,32 @@ fn a_loop_register_that_is_not_exec_on_one_edge_is_not_exec_at_the_head() {
     let joins: Vec<_> = p.blocks.iter().flat_map(|b| &b.phis).filter(|ph| ph.reg == ir::Reg::S(4)).collect();
     assert!(!joins.is_empty());
     assert!(joins.iter().all(|ph| !st.active.contains(&ph.value)), "s4 taken as EXEC at its loop's head");
+}
+
+#[test]
+fn scc_saved_at_its_own_branch_target_reads_as_that_branch_says() {
+    // The console compiler under register pressure: a mask operation whose result is
+    // overwritten unread (so no mask tracks it) branches on its SCC, and the target saves SCC
+    // into an SGPR (`s_mov_b32 s27, src_scc`, G-buffer vertex program `bbfc8b11c3bd8cf3`). That
+    // edge is taken only with SCC 0. In a mesh program no mask form gives that SCC.
+    let r = mesh(&[
+        0x7D88_0485, // v_cmp_gt_u32_e32 vcc, 5, v2
+        0x7E04_0501, // v_readfirstlane_b32 s2, v1
+        0xBE8A_047E, // s_mov_b64 s[10:11], exec
+        0xBF06_8002, // s_cmp_eq_u32 s2, 0
+        0xBF85_0002, // s_cbranch_scc1 +2
+        0x87FE_6A7E, // s_and_b64 exec, exec, vcc
+        0x7D88_0483, // v_cmp_gt_u32_e32 vcc, 3, v2
+        0x8A84_6A7E, // s_andn2_b64 s[4:5], exec, vcc (EXEC and VCC: joins)
+        0xBF84_0004, // s_cbranch_scc0 +4
+        0xBE84_0480, // s_mov_b64 s[4:5], 0
+        0x7E02_02F2, // v_mov_b32_e32 v1, 1.0
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+        0xBF82_0004, // s_branch +4
+        0xBE86_03FD, // s_mov_b32 s6, src_scc
+        0xBE84_0480, // s_mov_b64 s[4:5], 0
+        0x7E02_0206, // v_mov_b32_e32 v1, s6
+        0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+    ]);
+    assert!(r.is_ok(), "{:?}", r.err());
 }
