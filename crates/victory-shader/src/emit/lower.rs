@@ -15054,7 +15054,9 @@ impl<'a> Lower<'a> {
     }
 
     /// `VICTORY_DEBUG_PS=nanborn`: an image store's texel with a channel that is not finite stores
-    /// its program's marker (as `nan_markers` exports it) where the program made the value, and
+    /// its program's positive marker (`16384 + 256 * (byte >> 2)`, blue `512 * (byte >> 3)`, of
+    /// the id colour; unlike an export's, an R11G11B10 target keeps it) where the program made
+    /// the value, and
     /// zeros where it loaded it, so the pass trace's dumps name the programs that make them.
     /// `VICTORY_DEBUG_PS=nanzero`: zeros wherever (as exports do).
     fn nan_store_markers(&mut self, inst: &Inst, vals: &mut [V]) {
@@ -15086,7 +15088,13 @@ impl<'a> Lower<'a> {
         let rgb = debug_id_colour(&self.x.native.code);
         let zero = self.s.m.f32(0);
         for (ch, x) in vals.iter_mut().enumerate() {
-            let v = rgb.get(ch).map_or(-1024.0, |&byte| -(256.0 + f32::from(byte)));
+            // Positive, so that an unsigned float target (R11G11B10) keeps it: 16384 plus the
+            // colour's top six bits (blue five) in steps of 256 (blue 512), exact in all three.
+            let v = match ch {
+                0 | 1 => 16384.0 + 256.0 * f32::from(rgb[ch] >> 2),
+                2 => 16384.0 + 512.0 * f32::from(rgb[2] >> 3),
+                _ => 16384.0,
+            };
             let k = self.s.m.f32(v.to_bits());
             let y = self.s.m.select(c, zeroed, zero, *x);
             *x = self.s.m.select(c, marked, k, y);

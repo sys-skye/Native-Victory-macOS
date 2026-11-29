@@ -1402,10 +1402,21 @@ fn pass_present(resource: This) {
         for key in keys {
             let Some(info) = crate::resource::texture_info(key as This) else { continue };
             let (w, h) = (info.width as usize, info.height as usize);
-            let bpp = match info.format { 2 => 16, 10 | 11 | 16 => 8, 24 | 26 | 28 | 29 | 34 | 41 | 42 | 67 | 87 | 91 => 4, 49 | 54 | 56 | 57 => 2, 61 | 62 | 65 => 1, _ => 0 };
+            let bpp = match info.format {
+                2 => 16,
+                10 | 11 | 16 => 8,
+                24 | 26 | 28 | 29 | 34 | 41 | 42 | 67 | 87 | 91 => 4,
+                49 | 53 | 54 | 55 | 56 | 57 => 2,
+                61 | 62 | 65 => 1,
+                _ => 0,
+            };
             // A 3D texture (a colour grading table) is read whole; arrays are skipped.
             let d = if info.dimension == victory_formats::texture::Dimension::Tex3d { info.depth_or_layers.max(1) as usize } else { 1 };
-            if bpp == 0 || w * h == 0 || w * h > 3840 * 2160 || d == 1 && info.depth_or_layers > 1 && info.format != 28 {
+            // 16-bit depth (shadow maps): up to a 2048x8192 atlas, and an array's first layer.
+            let depth16 = matches!(info.format, 53 | 55);
+            let most = if depth16 { 2048 * 8192 } else { 3840 * 2160 };
+            let array = d == 1 && info.depth_or_layers > 1 && info.format != 28 && !depth16;
+            if bpp == 0 || w * h == 0 || w * h > most || array {
                 eprintln!("PASSTEX present={num} key={key:#x} fmt={} {w}x{h} layers={} skipped", info.format, info.depth_or_layers);
                 continue;
             }
@@ -1456,6 +1467,27 @@ fn pass_present(resource: This) {
                         top.truncate(12);
                         extra += &format!(" nanids={top:?} nanmixed={mixed}");
                     }
+                    // `nanborn`: an image store's positive marker (16384 plus the id colour's top
+                    // bits in steps of 256, blue 512), counted by the colour bits it keeps.
+                    let mut pos = std::collections::BTreeMap::<String, usize>::new();
+                    for c in &rgb {
+                        let step = [256.0, 256.0, 512.0];
+                        let k: Vec<f32> =
+                            c.iter().zip(step).map(|(&v, st)| (v - 16384.0) / st).collect();
+                        let fits =
+                            k.iter().zip([64.0, 64.0, 32.0]).all(|(&x, n)| x >= 0.0 && x < n);
+                        if fits && k.iter().all(|x| x.fract() == 0.0) {
+                            let b = [(k[0] as u8) << 2, (k[1] as u8) << 2, (k[2] as u8) << 3];
+                            let id = format!("{:02x}{:02x}{:02x}", b[0], b[1], b[2]);
+                            *pos.entry(id).or_default() += 1;
+                        }
+                    }
+                    if !pos.is_empty() {
+                        let mut top: Vec<_> = pos.into_iter().collect();
+                        top.sort_by_key(|e| std::cmp::Reverse(e.1));
+                        top.truncate(12);
+                        extra += &format!(" bornids={top:?}");
+                    }
                     // A few texels of 32-bit floats (exposure and histogram results): every channel, alpha too.
                     if info.format == 2 && w * h <= 16 {
                         let v: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
@@ -1466,6 +1498,20 @@ fn pass_present(resource: This) {
                 28 | 29 | 87 | 91 => {
                     let bgra = matches!(info.format, 87 | 91);
                     out.extend(raw.chunks_exact(4).flat_map(|p| if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] }));
+                }
+                53 | 55 => {
+                    // 16-bit depth: range, mean and texels at 0 and at 1, the high byte as grey.
+                    let v: Vec<u16> =
+                        raw.as_chunks::<2>().0.iter().map(|&p| u16::from_le_bytes(p)).collect();
+                    let (lo, hi) = (v.iter().min().copied(), v.iter().max().copied());
+                    let sum = v.iter().map(|&x| f64::from(x)).sum::<f64>();
+                    let mean = sum / v.len().max(1) as f64 / 65535.0;
+                    let zeros = v.iter().filter(|&&x| x == 0).count();
+                    let ones = v.iter().filter(|&&x| x == 0xffff).count();
+                    extra = format!(
+                        " depth16 min={lo:?} max={hi:?} mean={mean:.4} zeros={zeros} ones={ones}"
+                    );
+                    out.extend(v.iter().flat_map(|&x| [(x >> 8) as u8; 3]));
                 }
                 _ => {
                     // Any other: the low byte of up to three channels, as grey or colour.
