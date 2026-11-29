@@ -678,6 +678,20 @@ now numbers: copies of an EXEC mask in `0ef1184e45342d20`, of a constant-buffer 
 vertex programs), and 137 compute programs move on to "a descriptor read only as data". Tests: `gfx_refusal_tests::a_join_of_swapped_copies_of_one_value_is_that_value`,
 `a_join_of_copies_of_two_values_stays_refused`.
 
+A 64-bit XOR swap in a wave32 program can move a mask in one dword and data in the other: the
+title's tiled lighting programs swap `s[40:41]` with `s[8:9]`, where `s8` is a compare's mask and
+`s9` a float read back from a spill lane, then spill the float again. The swap's middle and last
+XORs are copies (`structure::xored_back`), but the whole instruction was lowered as a mask
+operation, so the float's dword became a mask too and its use was refused as "a lane mask read as
+data" (29 November: ten of the lighting programs writing the 1280×720 format 26 target in run
+65, `247d803c68248403` and four others refused so, and five refused at a join the float's dword
+reached, "a lane-mask join of an untracked mask: a value the translation could not make",
+`02824924f51520f7` among them). Each dword of such a copy now takes its own kind
+(`Lower::sop`): the mask dword stays a mask for the structure, the data dword is the copied value.
+This follows from the instructions alone (an XOR swap moves every bit of each dword); the swap's
+SCC has no value, as for any mask operation. Test:
+`gfx_refusal_tests::a_swap_of_a_mask_beside_data_keeps_the_data` (refused before).
+
 In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
 vector compare result. At the join each mesh thread uses its group index modulo the console
 wave size to read its bit. Wave64 takes lanes 32–63 from the high dword on the same edge.

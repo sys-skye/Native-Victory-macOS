@@ -5885,6 +5885,27 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        // A 64-bit swap of a wave32 program's pairs moves a mask in one dword and data in the
+        // other (a spilled float beside a compare's mask): each dword is a copy of its own kind,
+        // the mask's tracked as a mask (`structure`), the data's as the data. Its SCC has none.
+        if let Some(copies) = self.xor_copies(inst)
+            && inst.write(Reg::S(EXEC)).is_none()
+            && copies.iter().any(|&(_, a)| self.is_mask(Some(a)))
+            && copies.iter().any(|&(_, a)| !self.is_mask(Some(a)))
+        {
+            for &(w, a) in &copies {
+                let val = if self.is_mask(Some(a)) {
+                    Val::Missing(LANE_MASK)
+                } else {
+                    self.get(a).unwrap_or_else(Val::Missing)
+                };
+                self.vals.insert(w, val);
+            }
+            if let Some(scc) = scc {
+                self.vals.insert(scc, Val::Missing(LANE_MASK));
+            }
+            return Ok(());
+        }
         if inst.write(Reg::S(EXEC)).is_some()
             || (self.x.native.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
             || self.is_mask(lo)

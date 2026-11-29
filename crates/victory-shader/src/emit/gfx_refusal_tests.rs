@@ -3677,6 +3677,36 @@ const SWAPPED_COPIES: &[u32] = &[
     0xBF81_0000, // s_endpgm
 ];
 
+/// A 32-lane program swaps two SGPR pairs by three 64-bit XORs: `s[8:9]` holds a compare's mask
+/// (`s8`) beside data (`s9`, 7), as the title's lighting programs keep a spilled float beside a
+/// mask. After the swap `s40` is the mask, used as EXEC, and `s41` the data, stored. The whole
+/// pair was taken as a mask, so `s41` was refused as "a lane mask read as data" (five tiled
+/// lighting programs).
+const MIXED_SWAP: &[u32] = &[
+    0xD4C4_0008,
+    0x0002_0090, // v_cmp_gt_u32 s8, 16, v0
+    0xBE89_0387, // s_mov_b32 s9, 7
+    0xBEA8_0380, // s_mov_b32 s40, 0
+    0xBEA9_0380, // s_mov_b32 s41, 0
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0x89A8_0828, // s_xor_b64 s[40:41], s[40:41], s[8:9]
+    0x8988_0828, // s_xor_b64 s[8:9], s[40:41], s[8:9]
+    0x89A8_0828, // s_xor_b64 s[40:41], s[40:41], s[8:9] (s40 the mask, s41 7)
+    0x7E04_0229, // v_mov_b32 v2, s41
+    0x877E_7E28, // s_and_b32 exec_lo, s40, exec_lo
+    0x4A04_0481, // v_add_nc_u32 v2, 1, v2
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_swap_of_a_mask_beside_data_keeps_the_data() {
+    if let Err(e) = emit_cs(MIXED_SWAP, 64, false, false, false) {
+        panic!("{e}");
+    }
+}
+
 #[test]
 fn a_join_of_swapped_copies_of_one_value_is_that_value() {
     if let Err(e) = emit_cs(SWAPPED_COPIES, 32, false, false, false) {
