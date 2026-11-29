@@ -249,8 +249,21 @@ impl<B: GraphicsBackend> Default for Libraries<B> {
 /// not a translation setting).
 fn dropped_compute(name: &str) -> bool {
     static DROP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    let drop = DROP.get_or_init(|| {
-        let v = std::env::var("VICTORY_DROP_COMPUTE").unwrap_or_default();
+    named_in(&DROP, "VICTORY_DROP_COMPUTE", name)
+}
+
+/// `VICTORY_DROP_DRAW=<hash>[,<hash>...]`: the same for render pipelines (draws and mesh draws)
+/// whose name holds one of these shader hashes, vertex, mesh or pixel: to find which draw of a
+/// frame puts something wrong in a target, without a new shader cache.
+fn dropped_draw(name: &str) -> bool {
+    static DROP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    named_in(&DROP, "VICTORY_DROP_DRAW", name)
+}
+
+/// Whether `name` holds one of the comma-separated hashes of the variable `var` (read once).
+fn named_in(list: &std::sync::OnceLock<Vec<String>>, var: &str, name: &str) -> bool {
+    let drop = list.get_or_init(|| {
+        let v = std::env::var(var).unwrap_or_default();
         v.split(',').map(str::trim).filter(|h| !h.is_empty()).map(String::from).collect()
     });
     drop.iter().any(|h| name.contains(h.as_str()))
@@ -325,6 +338,10 @@ impl<B: PresentBackend> Title<B> {
         graphics: &Graphics,
         name: &str,
     ) -> Pipe<B> {
+        if dropped_draw(name) {
+            self.shaders.refuse(name, "dropped by VICTORY_DROP_DRAW".into());
+            return Pipe::Refused;
+        }
         // A described pipeline binds as a guessed one does (`make_render`, and the draw's
         // `memory_args` for either stage), so either gets the page table.
         if let Some(why) = refusal(vs, ps, true) {
