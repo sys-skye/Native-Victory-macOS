@@ -2514,6 +2514,92 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
     })
 }
 
+/// A buffer descriptor from the resource heap (s1) at a root-constant index (s0), read by a
+/// scalar load and also read as data (dword 2, its record count), stored per lane through a
+/// table UAV (s2). With no used-resource entry the heap buffer's size is its raw view's, as its
+/// scalar load reads it; a table (no entry) still gives no kind.
+fn heap_buffer_size_cs(heap: RootType) -> Result<Lowered, ShaderError> {
+    let words = [
+        0x8F04_8500u32, // s_lshl_b32 s4, s0, 5
+        0xBE86_0301,    // s_mov_b32 s6, s1
+        0xBE87_0380,    // s_mov_b32 s7, 0
+        0xF408_0203,
+        0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4
+        0xBE8C_0302, // s_mov_b32 s12, s2
+        0xBE8D_0380, // s_mov_b32 s13, 0
+        0xF408_0406,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xF420_0504,
+        0xFA00_0008, // s_buffer_load_dword s20, s[8:11], 0x8
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E02_020A, // v_mov_b32 v1, s10 (the record count)
+        0x4A02_0214, // v_add_nc_u32 v1, s20, v1
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0xE070_1000,
+        0x8004_0102, // buffer_store_dword v1, v2, s[16:19], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    let param = |root, user_data| RootParam {
+        root,
+        table_offset_dwords: 0,
+        sgprs: 1,
+        base_register: 0,
+        user_data,
+        slot: user_data,
+    };
+    let uav = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 2,
+        slot: 2,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![param(RootType::Constants, 0), param(heap, 1), param(RootType::Table, 2)],
+        used: vec![uav],
+        io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1] }),
+        code: bytes_of(&words),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs)?;
+    let st = structure::structure(&p)?;
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+    let io = io::raise(&p, &native)?;
+    lower::lower(&Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+        atomic_locks: false,
+        bias_as_gradients: false,
+        narrow_waves: false,
+        wave32_host: false,
+        zero_copy_memory: false,
+        view_marks: false,
+        rect_list: false,
+        copy_params: [0; 32],
+    })
+}
+
+#[test]
+fn a_heap_buffers_size_read_by_scalar_loads_is_its_raw_views() {
+    let l = heap_buffer_size_cs(RootType::ResourceHeap).unwrap();
+    assert!(!l.dxil.is_empty() && l.heap);
+    let err = heap_buffer_size_cs(RootType::Table).err().unwrap();
+    assert!(err.to_string().contains("a scalar-loaded buffer of unknown kind"), "{err}");
+}
+
 /// A table SRV the metadata gives no stride is read by element at the
 /// stride of its view in the host's view-stride table, as a heap-indexed
 /// one is; one with a stride keeps it.

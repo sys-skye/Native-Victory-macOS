@@ -7016,6 +7016,12 @@ impl<'a> Lower<'a> {
             // A buffer the code reads with scalar loads (`buf[buf.Length - 1]`
             // at a uniform index): structured by the used-resource entry's
             // stride, so its record count is in elements, else raw (bytes).
+            // One from the resource heap with no entry is raw, as its scalar
+            // loads read it (`s_buffer_load` lowering, "Constant buffers in
+            // the heap"): its record count is in bytes.
+            Fields::Smem { .. } if used.is_none() && self.is_heap_direct(&src) => {
+                ((11 | u, 0), None)
+            }
             Fields::Smem { .. } => {
                 let used = used.ok_or("a scalar-loaded buffer of unknown kind read as data")?;
                 if used.kind == ResourceType::Cbv {
