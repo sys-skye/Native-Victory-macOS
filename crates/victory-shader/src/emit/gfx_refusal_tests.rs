@@ -2519,27 +2519,34 @@ fn indexed_srv_cs(stride: u32) -> Result<Lowered, ShaderError> {
 /// table UAV (s2). With no used-resource entry the heap buffer's size is its raw view's, as its
 /// scalar load reads it; a table (no entry) still gives no kind.
 fn heap_buffer_size_cs(heap: RootType) -> Result<Lowered, ShaderError> {
-    let words = [
-        0x8F04_8500u32, // s_lshl_b32 s4, s0, 5
-        0xBE86_0301,    // s_mov_b32 s6, s1
-        0xBE87_0380,    // s_mov_b32 s7, 0
-        0xF408_0203,
-        0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4
-        0xBE8C_0302, // s_mov_b32 s12, s2
-        0xBE8D_0380, // s_mov_b32 s13, 0
-        0xF408_0406,
-        0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0xF420_0504,
-        0xFA00_0008, // s_buffer_load_dword s20, s[8:11], 0x8
-        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
-        0x7E02_020A, // v_mov_b32 v1, s10 (the record count)
-        0x4A02_0214, // v_add_nc_u32 v1, s20, v1
-        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
-        0xE070_1000,
-        0x8004_0102, // buffer_store_dword v1, v2, s[16:19], 0 offen
-        0xBF81_0000, // s_endpgm
-    ];
+    heap_cs(&HEAP_BUFFER_SIZE, heap)
+}
+
+const HEAP_BUFFER_SIZE: [u32; 19] = [
+    0x8F04_8500, // s_lshl_b32 s4, s0, 5
+    0xBE86_0301, // s_mov_b32 s6, s1
+    0xBE87_0380, // s_mov_b32 s7, 0
+    0xF408_0203,
+    0x0800_0000, // s_load_dwordx4 s[8:11], s[6:7], s4
+    0xBE8C_0302, // s_mov_b32 s12, s2
+    0xBE8D_0380, // s_mov_b32 s13, 0
+    0xF408_0406,
+    0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xF420_0504,
+    0xFA00_0008, // s_buffer_load_dword s20, s[8:11], 0x8
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0x7E02_020A, // v_mov_b32 v1, s10 (the record count)
+    0x4A02_0214, // v_add_nc_u32 v1, s20, v1
+    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+    0xE070_1000,
+    0x8004_0102, // buffer_store_dword v1, v2, s[16:19], 0 offen
+    0xBF81_0000, // s_endpgm
+];
+
+/// A wave32 program of 32 lanes with user data s0 a root constant, s1 the descriptor heap (as
+/// `heap`) and s2 a table holding a UAV.
+fn heap_cs(words: &[u32], heap: RootType) -> Result<Lowered, ShaderError> {
     let param = |root, user_data| RootParam {
         root,
         table_offset_dwords: 0,
@@ -2565,7 +2572,7 @@ fn heap_buffer_size_cs(heap: RootType) -> Result<Lowered, ShaderError> {
         layout: vec![param(RootType::Constants, 0), param(heap, 1), param(RootType::Table, 2)],
         used: vec![uav],
         io: StageIo::Cs(ComputeIo { rsrc2: 3 << 1, threads: [32, 1, 1] }),
-        code: bytes_of(&words),
+        code: bytes_of(words),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs)?;
     let st = structure::structure(&p)?;
@@ -2598,6 +2605,40 @@ fn a_heap_buffers_size_read_by_scalar_loads_is_its_raw_views() {
     assert!(!l.dxil.is_empty() && l.heap);
     let err = heap_buffer_size_cs(RootType::Table).err().unwrap();
     assert!(err.to_string().contains("a scalar-loaded buffer of unknown kind"), "{err}");
+}
+
+/// Each lane loads dword 2 of heap entry `lane` with a vector load (heap base s1 + lane × 32 +
+/// 8, the title's test of a buffer for being empty) and stores it through a table UAV: that is
+/// the record count of the view there. The view's other dwords have no host value, nor has a
+/// dword at an offset not known to be a whole record's.
+fn heap_record_count_cs(offset: u32, shift: u32) -> Result<Lowered, ShaderError> {
+    let words = [
+        0x3404_0080 | shift, // v_lshlrev_b32 v2, <shift>, v0
+        0x4A08_0401,         // v_add_nc_u32 v4, s1, v2
+        0x7E0A_0280,         // v_mov_b32 v5, 0
+        0xDC30_8000 | offset,
+        0x037D_0004, // global_load_dword v3, v[4:5], off offset:<offset>
+        0xBE8C_0302, // s_mov_b32 s12, s2
+        0xBE8D_0380, // s_mov_b32 s13, 0
+        0xF408_0406,
+        0xFA00_0000, // s_load_dwordx4 s[16:19], s[12:13], 0x0
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+        0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+        0xE070_1000,
+        0x8004_0301, // buffer_store_dword v3, v1, s[16:19], 0 offen
+        0xBF81_0000, // s_endpgm
+    ];
+    heap_cs(&words, RootType::ResourceHeap)
+}
+
+#[test]
+fn a_vector_load_of_a_heap_records_count_is_its_views_size() {
+    let l = heap_record_count_cs(8, 5).unwrap();
+    assert!(l.heap && l.root_srvs == [super::VIEW_STRIDES], "{:?}", l.root_srvs);
+    for (offset, shift) in [(12, 5), (8, 4)] {
+        let err = heap_record_count_cs(offset, shift).err().unwrap().to_string();
+        assert!(err.contains("other than the record count"), "{offset} {shift}: {err}");
+    }
 }
 
 /// A table SRV the metadata gives no stride is read by element at the

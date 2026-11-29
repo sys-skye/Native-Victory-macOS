@@ -1391,6 +1391,14 @@ impl<'a> Lower<'a> {
         let Some(Operand::Vector { reg, .. }) = *dst else {
             return Err("a global load result");
         };
+        if self.x.native.layout.get(a.param).is_some_and(|p| p.root == RootType::ResourceHeap) {
+            if n != 1 || sub.is_some() {
+                return Err("a vector load of a heap descriptor's dwords");
+            }
+            let x = self.heap_record_count(a)?;
+            self.write(inst, Reg::V(reg), x, guard);
+            return Ok(());
+        }
         let c = self.cur;
         let bytes = sub.map_or(4 * n, |(width, _)| width / 8);
         let (h, off) = if a.param == MEMORY {
@@ -1460,6 +1468,47 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// Dword 2 of the resource heap's descriptor a vector load at `a` reads, per lane: the
+    /// record count of the buffer view there (the title tests a lane's buffer for being empty by
+    /// loading the count from heap base + index × 32 + 8). It is the view's size over its stride
+    /// in the view-stride table (bytes for a raw view). Only an offset known to be a whole
+    /// record's (a shift left by 5 or more) plus 8 is read; other dwords have no host value.
+    fn heap_record_count(&mut self, a: Address) -> Result<V, Why> {
+        const WHY: Why = "a heap descriptor's dword other than the record count read by a vector \
+                          load, or at an offset not known to be a whole record's";
+        let aligned = |l: &Self, v: Value| {
+            l.def_inst(v).is_some_and(|i| {
+                let Fields::Valu(f) = &i.fields else { return false };
+                i.name() == "v_lshlrev_b32"
+                    && matches!(f.src.first(), Some(&Operand::Const(k))
+                        if crate::resource::inline(k).is_some_and(|k| (5..32).contains(&k)))
+            })
+        };
+        if a.offset % 32 != 8 || a.dynamic.is_some_and(|d| !aligned(self, d)) {
+            return Err(WHY);
+        }
+        let c = self.cur;
+        let mut byte = self.s.m.i32(a.offset);
+        if let Some(d) = a.dynamic {
+            let d = self.i32_of(d)?;
+            byte = self.s.m.bin(c, Bin::Add, byte, d);
+        }
+        let shift = self.s.m.i32(5);
+        let index = self.s.m.bin(c, Bin::LShr, byte, shift);
+        let h = self.s.heap_handle(c, index, false, a.dynamic.is_some(), (11, 0));
+        self.heap[0] = true;
+        let i32t = self.s.t.i32;
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+        let mip = self.s.m.undef(i32t);
+        let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+        let size = self.s.m.extract(c, d, 0);
+        let stride = self.stride_at(index);
+        let one = self.s.m.i32(1);
+        let raw = self.s.m.cmp(c, pred::IULT, stride, one);
+        let stride = self.s.m.select(c, raw, one, stride);
+        Ok(self.s.m.bin(c, Bin::UDiv, size, stride))
     }
 
     /// The 64-bit address a `global_*` instruction accesses in each lane:
