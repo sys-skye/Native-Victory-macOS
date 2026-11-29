@@ -3121,6 +3121,14 @@ impl<'a> Lower<'a> {
             return Err(VECTOR);
         };
         let wave64 = self.x.native.wave64;
+        // Each bit of a constant doubled (RDNA2 ISA, `S_BITREPLICATE_B64_B32`): the console
+        // compiler's EXEC of the upper 16 lanes of each 32 in a whole-wave prefix sum.
+        if inst.name() == "s_bitreplicate_b64_b32"
+            && wave64
+            && let Some(m) = super::wave::exec_constant(inst)
+        {
+            return Ok((self.s.m.i32(m as u32), self.s.m.i32((m >> 32) as u32)));
+        }
         let width = if wave64 { "_b64" } else { "_b32" };
         let name = inst.name().strip_prefix("s_").unwrap_or_default();
         let op = match name.strip_suffix(width) {

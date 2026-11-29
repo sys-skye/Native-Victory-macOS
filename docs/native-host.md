@@ -704,6 +704,14 @@ writing the 1280×720 format 26 target translate. Test:
 `gfx_refusal_tests::a_mask_swapped_with_a_descriptor_keeps_its_number` (32 lanes in lockstep and
 64 on the fast path; refused before for the descriptor's address read as data).
 
+An EXEC set to each bit of a constant doubled (`s_bitreplicate_b64_b32 exec, 0xff00ff00`: the
+upper 16 lanes of each 32, as the console compiler's whole-wave prefix sums set it) read as data
+in a wave64 program is that constant (`Lower::mask_number`, with `wave::exec_constant`). Its
+name ends in `_b32`, so it was refused as "written by a scalar instruction of the other width":
+compute `9c1d85b1e2db3c59` (664 dropped dispatches in run 65) elects one lane for an atomic after
+such a prefix sum and reads the EXEC there. Exact (RDNA2 ISA: bit `i` of the source to bits `2i`
+and `2i + 1`). Test: `gfx_refusal_tests::a_bitreplicated_constant_exec_reads_as_its_lanes`.
+
 In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
 vector compare result. At the join each mesh thread uses its group index modulo the console
 wave size to read its bit. Wave64 takes lanes 32–63 from the high dword on the same edge.

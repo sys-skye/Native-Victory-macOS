@@ -3810,6 +3810,31 @@ fn a_mask_swapped_with_a_descriptor_keeps_its_number() {
     }
 }
 
+/// A wave64 program sets EXEC to each bit of a constant doubled (`s_bitreplicate_b64_b32`, the
+/// upper 16 lanes of each 32, as the console compiler's whole-wave prefix sums do), copies it and
+/// stores the copy's low dword as data: the constant's lanes, `0xFFFF0000`. Its width was not
+/// modelled ("written by a scalar instruction of the other width"; a compute program electing a
+/// lane for an atomic after such a prefix sum).
+const BITREPLICATED_EXEC: &[u32] = &[
+    0xBE86_047E, // s_mov_b64 s[6:7], exec
+    0xBEFE_3BFF,
+    0xFF00_FF00, // s_bitreplicate_b64_b32 exec, 0xff00ff00
+    0xBE88_047E, // s_mov_b64 s[8:9], exec
+    0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+    0x7E04_0208, // v_mov_b32 v2, s8
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_bitreplicated_constant_exec_reads_as_its_lanes() {
+    if let Err(e) = emit_wave64_cs(BITREPLICATED_EXEC, 64, false) {
+        panic!("{e}");
+    }
+}
+
 #[test]
 fn a_join_of_swapped_copies_of_one_value_is_that_value() {
     if let Err(e) = emit_cs(SWAPPED_COPIES, 32, false, false, false) {
