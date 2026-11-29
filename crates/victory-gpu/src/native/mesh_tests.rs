@@ -58,6 +58,16 @@ fn translate_with(stage: HwStage, words: &[u32], meta: &[u8]) -> HostShader {
     shaders::translate(&c).unwrap()
 }
 
+/// A described pipeline's primitives come from its vertex shader, or else from its mesh shader
+/// (`glue::drawing_stage`): a mesh pipeline from a stream (subobject 24) has no vertex stage.
+#[test]
+fn a_mesh_pipeline_draws_with_its_mesh_shader() {
+    let drawing = crate::native::glue::drawing_stage::<u8>;
+    assert_eq!(drawing(&[("mesh", 1), ("pixel", 2)]), Some(&1));
+    assert_eq!(drawing(&[("pixel", 2), ("vertex", 3)]), Some(&3));
+    assert_eq!(drawing(&[("pixel", 2)]), None);
+}
+
 /// A guessed pipeline whose vertex program is mesh-style becomes a Metal mesh pipeline, with the
 /// thread-group size the converter reflects for its mesh shader.
 #[test]
