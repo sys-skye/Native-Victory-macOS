@@ -1767,7 +1767,7 @@ fn make_host_pipe_with(
             })),
             None => Pipe::Refused,
         },
-        Some(g) => match drawing_stage(&hosts) {
+        Some(g) => match find("vertex") {
             Some(vs) => t.render_pipe(vs, find("pixel"), &g, &name),
             None => {
                 t.refused_translation(&name, "a graphics pipeline without a vertex shader".into());
@@ -1775,14 +1775,6 @@ fn make_host_pipe_with(
             }
         },
     }
-}
-
-/// The stage of a graphics pipeline's `stages` that makes its primitives: the vertex shader, or
-/// else the mesh shader of a mesh pipeline (stream subobject 24), which `render_pipe` makes a
-/// Metal mesh pipeline as it does a mesh-style vertex program.
-pub(super) fn drawing_stage<'a, T>(stages: &'a [(&str, T)]) -> Option<&'a T> {
-    let find = |stage: &str| stages.iter().find(|h| h.0 == stage).map(|h| &h.1);
-    find("vertex").or_else(|| find("mesh"))
 }
 
 /// The shader path's counters: pipelines made and cached, refusals by reason.
