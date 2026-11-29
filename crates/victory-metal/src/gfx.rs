@@ -2134,16 +2134,27 @@ fn gated_args(serial: u64, forget: bool) -> String {
         // SAFETY: a shared buffer of `words` words, alive while its command buffer is in flight; a
         // landed one is read in its completion handler, before Metal releases it.
         let w: Vec<u32> = (0..words).map(|k| unsafe { (at as *const u32).add(k).read_unaligned() }).collect();
-        // A dispatch's gate holds what it runs, then what the record asked for.
-        let asked = if words == 6 { &w[3..] } else { &w[..] };
+        // A dispatch's or draw's gate holds what it runs, then what the record asked for.
+        let asked = match words {
+            6 | 8 | 10 => &w[words / 2..],
+            _ => &w[..],
+        };
         out.push_str(&format!(" | gpu read {name} {asked:?}"));
-        // A record past the most groups the gate runs, which ran nothing: each pipeline's first few.
-        if words == 6 && asked.iter().map(|g| u128::from(*g)).product::<u128>() > 1 << 22 {
+        // A record past the most groups (or vertices) the gate runs, which ran nothing: each
+        // pipeline's first few.
+        let past = match words {
+            6 => asked.iter().map(|g| u128::from(*g)).product::<u128>() > 1 << 22,
+            8 | 10 => u128::from(asked[0]) * u128::from(asked[1]) > 1 << 28,
+            _ => false,
+        };
+        if past {
             static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap();
             if seen.iter().filter(|n| **n == name).count() < 4 {
                 seen.push(name.clone());
-                tracing::warn!("metal: an indirect dispatch past the most groups ran nothing: {name} {asked:?}");
+                tracing::warn!(
+                    "metal: an indirect record past the most it asks ran nothing: {name} {asked:?}"
+                );
             }
         }
     }
@@ -2548,6 +2559,10 @@ kernel void gate(device const uint *count [[buffer(20)]],
                  device uint *out [[buffer(22)]],
                  constant uint4 &at [[buffer(23)]]) {
     bool run = at.z == 0u || at.x < count[0];
+    // A draw: no more than 2^28 vertices or indices over all its instances.
+    if (at.w == 0u) {
+        run = run && ulong(record[0]) * record[1] <= 268435456ul;
+    }
     if (at.w == 2u) {
         // Two steps: the product of three words does not fit 64 bits.
         ulong plane = ulong(record[0]) * record[1];
@@ -2560,6 +2575,10 @@ kernel void gate(device const uint *count [[buffer(20)]],
     }
     for (uint w = 0; w < at.y; w++) {
         out[w] = run ? record[w] : 0u;
+        // A draw's gate also keeps what the record asked for, after what it runs.
+        if (at.w == 0u) {
+            out[at.y + w] = record[w];
+        }
     }
     if (at.w == 1u) {
         // shortcut: an instanced rectangle list draws nothing (the rectangle translation takes the
@@ -2612,8 +2631,12 @@ impl Metal {
         let out = self
             .dev
             .newBufferWithLength_options(
-                // A dispatch's gate also keeps what the record asked for.
-                if kind == 2 { 24 } else { words as usize * 4 },
+                // A dispatch's or draw's gate also keeps what the record asked for.
+                match kind {
+                    2 => 24,
+                    0 => words as usize * 8,
+                    _ => words as usize * 4,
+                },
                 // Tracing reads the record the GPU used back (`GATED`).
                 if self.trace_fails { MTLResourceOptions::StorageModeShared } else { MTLResourceOptions::StorageModePrivate },
             )
@@ -2893,13 +2916,10 @@ impl Metal {
                 None => a.setLoadAction(MTLLoadAction::Load),
             }
         }
-        // Counted indirect draws, indirect rectangle lists and indirect mesh dispatches (for the
-        // most groups they may ask for) are gated first, in a compute pass of their own; when
-        // tracing, every indirect draw is, so what the GPU read is known.
-        let gated = |d: &Draw<'_, Metal>| {
-            d.indirect.is_some()
-                && (d.count.is_some() || matches!(d.call, DrawCall::Rects | DrawCall::Mesh { .. }) || self.trace_fails)
-        };
+        // Every indirect draw is gated first, in a compute pass of its own: a count buffer's limit,
+        // a rectangle list's rewrite, and the most vertices, indices or mesh groups a record may
+        // ask for (a record in memory the title reuses can hold leftovers).
+        let gated = |d: &Draw<'_, Metal>| d.indirect.is_some();
         let mut gates = Vec::new();
         if rp.draws.iter().any(gated) {
             let c = cb.computeCommandEncoder().ok_or("no compute encoder")?;
@@ -2924,7 +2944,13 @@ impl Metal {
                         let g = self.encode_gate(&c, d.count, record, words, kind, set_on_queue).inspect_err(|_| c.endEncoding())?;
                         if self.trace_fails {
                             let name = format!("{} {}", if kind == 2 { "mesh draw" } else { "draw" }, gates.len());
-                            self.trace_args.borrow_mut().push((name, g.contents().as_ptr() as usize, if kind == 2 { 6 } else { words as usize }));
+                            let kept = match kind {
+                                2 => 6,
+                                0 => 2 * words as usize,
+                                _ => words as usize,
+                            };
+                            let at = g.contents().as_ptr() as usize;
+                            self.trace_args.borrow_mut().push((name, at, kept));
                         }
                         Some(g)
                     }

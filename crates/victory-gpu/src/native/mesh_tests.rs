@@ -187,6 +187,39 @@ fn an_indirect_mesh_dispatch_past_the_most_groups_draws_nothing() {
     }
 }
 
+/// A draw record that asks for more than 2^28 vertices over its instances draws nothing (a
+/// record in memory the title reuses can hold leftovers, which Metal would draw for as long as
+/// they take); one below that draws as the direct draw does. The past record is small enough to
+/// end soon even if it ran.
+#[test]
+fn an_indirect_draw_past_the_most_vertices_draws_nothing() {
+    let Some(mut t) = title() else { return };
+    let direct = {
+        let (color, mut list) = rect_list_into(&mut t);
+        list.draw_instanced(4, 1, 0, 0).unwrap();
+        super::run(&t.host, &[&list]);
+        pixels(&t, &color)
+    };
+    let pool = super::Pool::new(&t.host, 1);
+    let records = [
+        ([4u32, 1, 0, 0], true),
+        ([(1 << 28) + 4, 1, 0, 0], false),
+        ([2, (1 << 27) + 1, 0, 0], false),
+    ];
+    for (record, draws) in records {
+        pool.write(0, &record);
+        let (color, mut list) = rect_list_into(&mut t);
+        list.draw_indirect(pool.va(0), false).unwrap();
+        super::run(&t.host, &[&list]);
+        let got = pixels(&t, &color);
+        if draws {
+            assert_eq!(got, direct, "record {record:?}");
+        } else {
+            assert!(got.iter().all(|p| *p == [0; 4]), "record {record:?}");
+        }
+    }
+}
+
 /// 16-bit parameters across guessed stages (`graphics::HALF`): the triangle program exports
 /// param0 as two packed dwords (x: 1.0 high, 0.5 low; y: 0.25 high, 0.75 low), and the pixel
 /// program interpolates each half with `v_interp_p1ll_f16`/`v_interp_p2_f16` (low and `high`)
