@@ -14821,6 +14821,7 @@ impl<'a> Lower<'a> {
                     v == "nanid"
                         || v == "nanin"
                         || v == "nanborn"
+                        || v.starts_with("nanborn:") && self.nan_probe
                         || v == "nanzero"
                         || v.starts_with("nanpc:")
                 })
@@ -14950,7 +14951,7 @@ impl<'a> Lower<'a> {
     fn nan_markers(&mut self, ready: &mut [(usize, u8, &'static str, V)]) {
         let rgb = debug_id_colour(&self.x.native.code);
         let c = self.cur;
-        let born = std::env::var("VICTORY_DEBUG_PS").is_ok_and(|v| v == "nanborn");
+        let born = std::env::var("VICTORY_DEBUG_PS").is_ok_and(|v| crate::ir::nan_born(&v));
         // `nanborn`: whether the lane's last value to stop being finite was loaded (passed on).
         let zero_all = std::env::var("VICTORY_DEBUG_PS").is_ok_and(|v| v == "nanzero");
         let passed = match (born, self.nan_pc) {
@@ -15060,7 +15061,7 @@ impl<'a> Lower<'a> {
         let mode = std::env::var("VICTORY_DEBUG_PS").unwrap_or_default();
         let passed = match mode.as_str() {
             "nanzero" => self.s.m.bool(true),
-            "nanborn" if self.nan_probe => {
+            m if crate::ir::nan_born(m) && self.nan_probe => {
                 let code = match inst.read(Reg::S(crate::ir::NAN_LAST)).map(|v| self.i32_data(v)) {
                     Some(Ok(x)) => x,
                     _ => self.s.m.i32(0),

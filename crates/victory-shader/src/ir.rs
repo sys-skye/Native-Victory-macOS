@@ -189,7 +189,7 @@ pub fn build_bounded(
     let list = gfx10::decode(code)?;
     let probe = nan_probe(code);
     // `nanborn` watches loads only (a program's every float result is too much to watch).
-    let born = std::env::var("VICTORY_DEBUG_PS").is_ok_and(|v| v == "nanborn");
+    let born = std::env::var("VICTORY_DEBUG_PS").is_ok_and(|v| nan_born(&v));
     // `nanpc:<id>:math` watches loads and the operations that make NaNs and infinities of
     // finite operands (reciprocals, roots, logarithms, ...), not every float result.
     let math = std::env::var("VICTORY_DEBUG_PS")
@@ -382,11 +382,16 @@ pub fn nan_probe(code: &[u8]) -> Option<std::ops::Range<usize>> {
     if v == "nanborn" {
         return Some(0..usize::MAX);
     }
-    let mut it = v.strip_prefix("nanpc:")?.split(':');
-    let want = it.next()?;
     let h = code.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
     let [r, g, b, _] = h.to_le_bytes();
-    if format!("{r:02x}{g:02x}{b:02x}") != want {
+    let id = format!("{r:02x}{g:02x}{b:02x}");
+    // `nanborn:<rrggbb>,...`: `nanborn` in these programs only.
+    if let Some(list) = v.strip_prefix("nanborn:") {
+        return list.split(',').any(|w| w.trim() == id).then_some(0..usize::MAX);
+    }
+    let mut it = v.strip_prefix("nanpc:")?.split(':');
+    let want = it.next()?;
+    if id != want {
         return None;
     }
     let range = it.next().and_then(|r| {
@@ -394,6 +399,12 @@ pub fn nan_probe(code: &[u8]) -> Option<std::ops::Range<usize>> {
         Some(usize::from_str_radix(a, 16).ok()?..usize::from_str_radix(b, 16).ok()?)
     });
     Some(range.unwrap_or(0..usize::MAX))
+}
+
+/// `VICTORY_DEBUG_PS=nanborn`, or `nanborn:<rrggbb>,...` (the programs of those debug id
+/// colours only; [`nan_probe`]).
+pub fn nan_born(mode: &str) -> bool {
+    mode == "nanborn" || mode.starts_with("nanborn:")
 }
 
 /// Whether a VALU's result is an f32 (`v_cvt_<dst>_<src>`: the first type named).
