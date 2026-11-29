@@ -3132,6 +3132,25 @@ fn byte_packing_matches_the_hardware() {
     )]));
 }
 
+/// `v_cvt_pk_u16_u32` and `v_cvt_pk_i16_i32`: S0 saturated to 16 bits into the low half, S1
+/// into the high one (RDNA2 ISA).
+#[test]
+fn integer_packing_matches_the_hardware() {
+    let mut xs = U32_EDGES.to_vec();
+    xs.extend([0xFFFF, 0x1_0000, 0x7FFF, 0x8000, 0xFFFF_8000, 0xFFFF_7FFF]);
+    let inputs = triples(&xs, &xs, &[0]);
+    let u16s = |x: u32| x.min(0xFFFF);
+    let i16s = |x: u32| (x as i32).clamp(-32768, 32767) as u32 & 0xFFFF;
+    assert_clean(check(&[
+        probe(vop3(0x36A, 5, [v(1), v(2), 0], NONE), inputs.clone(), INT, move |i| {
+            vec![u16s(i[0]) | u16s(i[1]) << 16]
+        }),
+        probe(vop3(0x36B, 5, [v(1), v(2), 0], NONE), inputs, INT, move |i| {
+            vec![i16s(i[0]) | i16s(i[1]) << 16]
+        }),
+    ]));
+}
+
 /// One half of `v_cvt_pknorm_u16_f32` (`signed`: of `v_cvt_pknorm_i16_f32`):
 /// round(clamp(x, 0 or -1, 1) * 65535 or 32767) to nearest even, the
 /// product an f32, as Mesa computes packUnorm2x16 and packSnorm2x16, which

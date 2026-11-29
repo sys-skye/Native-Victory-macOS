@@ -11415,6 +11415,31 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.bin(c, Bin::Sub, m, one);
                 self.s.m.bin(c, Bin::Shl, m, b)
             }
+            "v_cvt_pk_u16_u32" | "v_cvt_pk_i16_i32" => {
+                // Two integers saturated to 16 bits, src0 in the low half and src1 in the
+                // high one (unsigned: at most 0xFFFF; signed: -32768..32767).
+                let signed = name == "v_cvt_pk_i16_i32";
+                let mut halves = Vec::new();
+                for n in 0..2 {
+                    let x = s(self, n)?;
+                    let x = if signed {
+                        let (lo, hi) = (k(self, (-32768i32) as u32), k(self, 32767));
+                        let below = self.s.m.cmp(c, pred::SLT, x, lo);
+                        let x = self.s.m.select(c, below, lo, x);
+                        let above = self.s.m.cmp(c, pred::SGT, x, hi);
+                        self.s.m.select(c, above, hi, x)
+                    } else {
+                        let max = k(self, 0xFFFF);
+                        let above = self.s.m.cmp(c, pred::IUGT, x, max);
+                        self.s.m.select(c, above, max, x)
+                    };
+                    let ffff = k(self, 0xFFFF);
+                    halves.push(self.s.m.bin(c, Bin::And, x, ffff));
+                }
+                let k16 = k(self, 16);
+                let hi = self.s.m.bin(c, Bin::Shl, halves[1], k16);
+                self.s.m.bin(c, Bin::Or, halves[0], hi)
+            }
             "v_cvt_pk_u8_f32" => {
                 // src0 rounded to nearest even and saturated to a byte, into
                 // byte src1[1:0] of src2.
