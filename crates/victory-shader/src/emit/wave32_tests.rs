@@ -336,8 +336,9 @@ fn a_test_whether_any_lane_differs_from_the_first_is_each_host_waves() {
     // what `v_readfirstlane_b32` read of it and skip a store where none differs (SCC of the
     // compare ANDed with EXEC, read as data by `s_absdiff_i32`). Each host wave reads its own
     // first lane, so the test is each host wave's (`waveAnyTrue`), with no exchange. Against
-    // another VGPR's first lane the mask is a lane mask like any other, whose test needs both
-    // halves: refused in divergent code.
+    // another VGPR's first lane the mask is a lane mask like any other: with nothing that waits
+    // for the other host wave, the test is still each host wave's own (`Lower::exec_test`); in a
+    // program with LDS it needs both halves, refused in divergent code.
     let program = |first: u32| {
         vec![
             0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
@@ -364,10 +365,55 @@ fn a_test_whether_any_lane_differs_from_the_first_is_each_host_waves() {
     };
     let l = host32(&program(0x7E08_0501), 128); // v_readfirstlane_b32 s4, v1
     assert!(!l.exchanges);
-    let r = lowered(&program(0x7E08_0500), 128, false, true); // v_readfirstlane_b32 s4, v0
+    let l = host32(&program(0x7E08_0500), 128); // v_readfirstlane_b32 s4, v0
+    assert!(!l.exchanges);
+    let r = lowered(&program(0x7E08_0500), 128, true, true); // the same, with LDS
     assert!(
         matches!(&r, Err(crate::ShaderError::Unsupported { what, .. })
             if *what == lower::DIVERGENT_EXCHANGE),
+        "{:?}",
+        r.as_ref().map(|l| l.exchanges)
+    );
+}
+
+#[test]
+fn a_join_after_a_branch_on_a_first_lane_read_is_not_the_waves_one_edge() {
+    // Two console waves (no lockstep). An if/else on SCC leaves a compare's mask in s[6:7] on
+    // one arm and scalar data on the other; after the join the pair is EXEC. On a branch every
+    // console wave takes whole (the group id) both host waves come along the same edge, so the
+    // join holds that edge's number. On a `v_readfirstlane_b32` the host waves can come along
+    // different edges, and that number would mix them (`Lower::uniform_join`): the join is no
+    // longer the wave's one edge, and with data on an arm it is refused.
+    let program = |cmp: u32| {
+        [
+            0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+            0x4A02_02FA,
+            0xFF09_1101, // v_add_nc_u32_dpp v1, v1, v1 row_shr:1 bound_ctrl (the console's lanes)
+            0x7E10_0280, // v_mov_b32_e32 v8, 0
+            0x7E12_0280, // v_mov_b32_e32 v9, 0
+            0x7E08_0501, // v_readfirstlane_b32 s4, v1
+            cmp,         // s_cmp_eq_u32 s2, 0 (the group id) or s4, 0
+            0xBF85_0003, // s_cbranch_scc1 else
+            0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+            0xBE86_046A, // s_mov_b64 s[6:7], vcc
+            0xBF82_0002, // s_branch join
+            // else:
+            0x9206_8304, // s_mul_i32 s6, s4, 3
+            0xBE87_0304, // s_mov_b32 s7, s4
+            // join:
+            0xBE8A_2406, // s_and_saveexec_b64 s[10:11], s[6:7]
+            0x7E0A_02F2, // v_mov_b32_e32 v5, 1.0
+            0xDC70_8000,
+            0x007D_0508, // global_store_dword v[8:9], v5, off
+            0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+            S_ENDPGM,
+        ]
+    };
+    host32(&program(0xBF06_8002), 128);
+    let r = lowered(&program(0xBF06_8004), 128, false, true);
+    assert!(
+        matches!(&r, Err(crate::ShaderError::Unsupported { what, .. })
+            if what.contains("at a join of several edges")),
         "{:?}",
         r.as_ref().map(|l| l.exchanges)
     );

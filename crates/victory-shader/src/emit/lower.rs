@@ -394,6 +394,12 @@ struct Lower<'a> {
     /// cross-lane operations: lanes are `flat & 63`, and what reaches across
     /// the halves goes through group-shared memory (`lower/halves.rs`).
     halves: bool,
+    /// The program has no `s_barrier` and no LDS: no host wave ever waits for another, so the
+    /// two halves of a console wave may take different ways ([`Lower::exec_test`]).
+    unsynced: bool,
+    /// With [`Lower::halves`]: SCC values the two host waves of a console wave may hold apart
+    /// (`split_scc`), which [`Lower::uniform_join`] does not count as the wave's one way.
+    split: Set<Value>,
     /// Lockstep in a group of several console waves (`lockstep.rs`): the two host waves of one
     /// console wave meet each other at its exchanges and LDS writes, not the whole group
     /// ([`Lower::pair_sync`]); the others are elsewhere in the program.
@@ -1201,6 +1207,14 @@ impl<'a> Lower<'a> {
                 s.wave_size = Some(wave);
             }
         }
+        let unsynced = s.lds_dwords == 0 && !insts().any(|i| i.name() == "s_barrier");
+        // Whole-wave tests each host wave answers on its own (`Lower::exec_test`).
+        let own: Vec<Value> = if halves && unsynced {
+            insts().filter(|i| and_exec(i)).filter_map(|i| i.write(Reg::Scc)).collect()
+        } else {
+            Vec::new()
+        };
+        let split = if halves { split_scc(p, &Set::default(), &own) } else { Set::default() };
         let mut no_barrier = Set::default();
         let (mut mesh_lds, mut mesh_phases) = (Map::default(), Vec::new());
         if let StageIo::Ms(ms) = &x.native.io {
@@ -1314,6 +1328,8 @@ impl<'a> Lower<'a> {
             console_lanes,
             host32,
             halves,
+            unsynced,
+            split,
             pair_sync,
             once,
             mesh_lds,
@@ -2843,12 +2859,13 @@ impl<'a> Lower<'a> {
                 Some(&b) if b == self.cur_ir => self.cur,
                 Some(&b) => self.tail[b].ok_or("SCC written after its use")?,
             };
-            // A test whether any lane differs from the first, in code where the two host waves
-            // of a console wave do not meet (`first_lane_differs`): each host wave's own.
+            // A test whether any lane differs from the first (`first_lane_differs`), or any
+            // whole-wave test in a program where no host wave waits for another (`exec_test`),
+            // in code where the two host waves of a console wave do not meet: each one's own.
             if self.halves
                 && !self.x.st.lockstep
                 && self.def_block.get(&v).is_some_and(|&b| !self.once[b])
-                && self.first_lane_differs(lo)
+                && (self.first_lane_differs(lo) || self.unsynced && self.exec_test(lo))
                 && let Some(&m) = self.x.st.masks.get(&lo)
             {
                 let bit = self.boolean(m, at)?;
@@ -12257,6 +12274,22 @@ impl<'a> Lower<'a> {
     fn uniform_join(&self, b: usize, uniform_scc: impl Fn(Value) -> bool) -> bool {
         let st = self.x.st;
         let preds = &self.x.p.blocks[b].preds;
+        // A console wave split into host waves: an SCC the two may hold apart, which tells the
+        // ways in apart, lets each host wave come its own way (an if/else on it reaches the join
+        // through two jumps).
+        if !self.split.is_empty() {
+            let own = st.bools.support(st.reach[b]);
+            let apart = |m: Bool| {
+                st.bools.support(m).iter().any(|a| {
+                    matches!(a, Atom::Uniform(v) if self.split.contains(v)) && !own.contains(a)
+                })
+            };
+            if preds.iter().filter(|&&q| self.block[q].is_some()).any(|&q| {
+                self.lane_edge(q, b).iter().any(|&(m, _)| apart(m))
+            }) {
+                return false;
+            }
+        }
         preds
             .iter()
             .filter(|&&q| self.block[q].is_some())
@@ -15669,6 +15702,17 @@ impl<'a> Lower<'a> {
         leaf
     }
 
+    /// Whether mask `lo` is EXEC ANDed with another mask (`s_and_b32`/`b64`): its SCC, read as
+    /// data, is the console wave's test whether some lane it runs has that mask's bit. With
+    /// nothing in the program that waits for another host wave ([`Lower::unsynced`]), each host
+    /// wave takes its own answer (`waveAnyTrue`) where the console wave may run split: the
+    /// light-tile programs test whether every lane is fully lit before taking a path without
+    /// shadow samples, which is valid for each lane it is taken for, so a host wave whose lanes
+    /// are all lit takes it where the console wave, lit only in one half, does not.
+    fn exec_test(&self, lo: Value) -> bool {
+        self.def_inst(lo).is_some_and(and_exec)
+    }
+
     /// Whether mask `lo` is EXEC ANDed with a compare for inequality of a VGPR with what
     /// `v_readfirstlane_b32` read of it in the same block: the lanes whose value is not the first
     /// lane's. On a 32-lane host each host wave reads its own first lane (`lower/halves.rs`), so
@@ -15679,19 +15723,19 @@ impl<'a> Lower<'a> {
     /// branch where the console does not (the light-tile programs' test whether a coarse shadow
     /// is the same everywhere before filtering it).
     fn first_lane_differs(&self, lo: Value) -> bool {
+        if !self.exec_test(lo) {
+            return false;
+        }
         let Some(and) = self.def_inst(lo) else { return false };
         let Fields::Sop { src, .. } = &and.fields else { return false };
         let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: b, .. }] = src[..] else {
             return false;
         };
-        let m = match (a, b) {
-            (EXEC, m) | (m, EXEC) if m != EXEC => m,
-            _ => return false,
-        };
+        let m = if a == EXEC { b } else { a };
         let names = ["v_cmp_neq_f32", "v_cmp_lg_f32", "v_cmp_ne_u32", "v_cmp_ne_i32"];
         let Some(cmp) = and.read(Reg::S(m)).and_then(|x| self.def_inst(x)) else { return false };
         let Fields::Valu(c) = &cmp.fields else { return false };
-        if !matches!(and.name(), "s_and_b32" | "s_and_b64") || !names.contains(&cmp.name()) {
+        if !names.contains(&cmp.name()) {
             return false;
         }
         let read = |op: &Operand| match *op {
@@ -16322,7 +16366,7 @@ impl<'a> Lower<'a> {
             let uniform = self.uniform_join(b, |_| true);
             let mesh_number = uniform && mesh_branch && {
                 // Each host half can read a different first lane.
-                let split = mesh_split.get_or_insert_with(|| split_scc(p, &Set::default()));
+                let split = mesh_split.get_or_insert_with(|| split_scc(p, &Set::default(), &[]));
                 !split.contains(&phi.value)
                     && high.is_none_or(|h| !split.contains(&h.value))
                     && self.uniform_join(b, |scc| !split.contains(&scc))
@@ -16621,7 +16665,7 @@ pub(crate) fn once_blocks(p: &Program) -> Vec<bool> {
 /// read alike after a barrier ([`barrier_reads`]).
 pub(crate) fn barrier_blocks(p: &Program, st: &Structured) -> Vec<bool> {
     let n = p.blocks.len();
-    let split = split_scc(p, &barrier_reads(p, st));
+    let split = split_scc(p, &barrier_reads(p, st), &[]);
     (0..n)
         .map(|b| {
             if !p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier") {
@@ -16788,17 +16832,26 @@ fn barrier_phases(p: &Program) -> Vec<Option<u64>> {
     }
 }
 
+/// Whether `inst` ANDs EXEC with another mask (`s_and_b32`/`b64`; [`Lower::exec_test`]).
+fn and_exec(inst: &Inst) -> bool {
+    let Fields::Sop { src, .. } = &inst.fields else { return false };
+    matches!(inst.name(), "s_and_b32" | "s_and_b64")
+        && matches!(src[..], [Operand::Scalar { code: a, .. }, Operand::Scalar { code: b, .. }]
+            if (a == EXEC) != (b == EXEC))
+}
+
 /// SCC values that can differ between the host waves of one console wave:
 /// those computed from a `v_readfirstlane_b32` result, which each host wave
-/// reads of its own first lane, unless what it reads is one of `alike`.
-fn split_scc(p: &Program, alike: &Set<Value>) -> Set<Value> {
+/// reads of its own first lane, unless what it reads is one of `alike`, and from `own`, values
+/// each host wave computes for itself.
+fn split_scc(p: &Program, alike: &Set<Value>, own: &[Value]) -> Set<Value> {
     let first_lane_apart = |i: &Inst| {
         i.name() == "v_readfirstlane_b32"
             && !matches!(&i.fields, Fields::Valu(v) if matches!(v.src.first(),
                 Some(&Operand::Vector { reg, .. })
                     if i.read(Reg::V(reg)).is_some_and(|x| alike.contains(&x))))
     };
-    let mut from = Set::default();
+    let mut from: Set<Value> = own.iter().copied().collect();
     loop {
         let n = from.len();
         for b in &p.blocks {
@@ -16825,7 +16878,7 @@ fn split_scc(p: &Program, alike: &Set<Value>) -> Set<Value> {
 /// so do its host waves: no SCC from [`split_scc`]).
 pub(crate) fn wave_blocks(p: &Program, st: &Structured) -> Vec<bool> {
     let n = p.blocks.len();
-    let split = split_scc(p, &Set::default());
+    let split = split_scc(p, &Set::default(), &[]);
     let mut once = once_blocks(p);
     for (b, once) in once.iter_mut().enumerate() {
         let mut seen = vec![false; n];

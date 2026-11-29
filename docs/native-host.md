@@ -1994,7 +1994,31 @@ were refused, so their dispatches were dropped and every count stayed 0.
   once, where the exchange is there and gives the console's answer. Both programs translate on
   the fast path. Test:
   `wave32_tests::a_test_whether_any_lane_differs_from_the_first_is_each_host_waves`
-  (refused before; against another VGPR's first lane it stays refused).
+  (refused before; against another VGPR's first lane it stays refused in a program with LDS).
+- A join after such a branch is no longer a join every lane enters along the wave's one edge
+  (`Lower::uniform_join`, 29 November). An if/else on an SCC reaches its join through two jumps,
+  and a lane mask joined there was read as the number the wave's one edge brought; with the halves
+  of a console wave apart on that SCC, one half brings the mask from one edge and the other from
+  the other, and the numbers mixed: run 69 showed a band of tile-shaped garbage over the middle of
+  the frame, from `fa229615` and `e2a55bc9` (gone with both dropped, and with the first-lane test
+  forced to "some lane differs"). Now a join is not uniform where an SCC of `split_scc` (computed
+  from a `v_readfirstlane_b32`, or a whole-wave test each host wave answers itself) tells the
+  edges into it apart: it is in an edge's condition and not in the join's own. With all seven
+  light-tile computes on (these two and the three below, and `cea489b79471ae41` and
+  `facae4e1cc3c251f`, which the next rule also lets through), the band is gone. Test:
+  `wave32_tests::a_join_after_a_branch_on_a_first_lane_read_is_not_the_waves_one_edge` (data on
+  one arm: accepted on a branch on the group id, refused on a first-lane read; accepted before).
+- Any whole-wave test the same way, in a program with no `s_barrier` and no LDS
+  (`Lower::unsynced`, `exec_test`): SCC of a mask ANDed with EXEC (`s_and_b32`/`b64`), read as
+  data, in divergent code of a split console wave is each host wave's `waveAnyTrue`. With nothing
+  that waits for the other host wave, the halves taking different ways cannot hang. The light-tile
+  computes `46130467a01e0600`, `7a9921fa6c1bd936` and `ab95b63f73b77253` test whether every lane
+  is fully lit (`v_cmp_eq_f32 1.0` of three channels, `s_nand_b64`, ANDed with EXEC, `s_mov_b32 s,
+  src_scc`) and then take a path without the shadow samples (it sets three results to 1.0), else
+  sample. Guess: that path is valid for each lane it is taken for, so a host wave whose lanes are
+  all lit takes it where the console wave, lit only in one half, does not; the result differs from
+  the console's only in which of two valid paths a lane takes. Test: the same, with the other
+  VGPR's first lane and no LDS (no exchange).
 
 `VICTORY_TRACE_TARGETS=1` cannot show this: an indirect draw counts as drawn when it is encoded,
 whatever the GPU later reads as its count.
