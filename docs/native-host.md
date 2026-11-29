@@ -2001,13 +2001,20 @@ were refused, so their dispatches were dropped and every count stayed 0.
   of a console wave apart on that SCC, one half brings the mask from one edge and the other from
   the other, and the numbers mixed: run 69 showed a band of tile-shaped garbage over the middle of
   the frame, from `fa229615` and `e2a55bc9` (gone with both dropped, and with the first-lane test
-  forced to "some lane differs"). Now a join is not uniform where an SCC of `split_scc` (computed
-  from a `v_readfirstlane_b32`, or a whole-wave test each host wave answers itself) tells the
-  edges into it apart: it is in an edge's condition and not in the join's own. With all seven
-  light-tile computes on (these two and the three below, and `cea489b79471ae41` and
-  `facae4e1cc3c251f`, which the next rule also lets through), the band is gone. Test:
-  `wave32_tests::a_join_after_a_branch_on_a_first_lane_read_is_not_the_waves_one_edge` (data on
-  one arm: accepted on a branch on the group id, refused on a first-lane read; accepted before).
+  forced to "some lane differs"). Now a join is not uniform where an SCC made from a whole-wave
+  test each host wave answers itself (`Lower::split`, the next rule's) tells the edges into it
+  apart: it is in an edge's condition and not in the join's own. An SCC of a
+  `v_readfirstlane_b32` (`split_scc`) does not count: each half then takes the way the console
+  wave would have taken with that half's first lane, which the title allows (a waterfall loop
+  works for any first lane; a value the title knows is the same in every lane reads alike). The
+  first version counted those too and refused 34 more containers of the warm-up, 10 of them
+  computes a run uses (their waterfall loops' `s_andn2_wrexec_b64` and the switches inside):
+  run 70 smeared the whole frame. With all seven light-tile computes on (these two and the
+  three below, and `cea489b79471ae41` and `facae4e1cc3c251f`, which the next rule also lets
+  through), the band is gone. Test:
+  `wave32_tests::a_join_after_a_branch_on_a_whole_wave_test_is_not_the_waves_one_edge` (data on
+  one arm: accepted on a branch on the group id or a first-lane read, refused on a whole-wave
+  test; accepted before).
 - Any whole-wave test the same way, in a program with no `s_barrier` and no LDS
   (`Lower::unsynced`, `exec_test`): SCC of a mask ANDed with EXEC (`s_and_b32`/`b64`), read as
   data, in divergent code of a split console wave is each host wave's `waveAnyTrue`. With nothing

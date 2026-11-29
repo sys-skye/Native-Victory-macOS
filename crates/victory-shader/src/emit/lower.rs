@@ -397,8 +397,10 @@ struct Lower<'a> {
     /// The program has no `s_barrier` and no LDS: no host wave ever waits for another, so the
     /// two halves of a console wave may take different ways ([`Lower::exec_test`]).
     unsynced: bool,
-    /// With [`Lower::halves`]: SCC values the two host waves of a console wave may hold apart
-    /// (`split_scc`), which [`Lower::uniform_join`] does not count as the wave's one way.
+    /// With [`Lower::halves`]: SCC values made from a whole-wave test each host wave answers on
+    /// its own ([`Lower::exec_test`]), which [`Lower::uniform_join`] does not count as the
+    /// wave's one way. Not those of a `v_readfirstlane_b32` (`split_scc`): each host wave
+    /// takes the way the console wave would have taken with that first lane.
     split: Set<Value>,
     /// Lockstep in a group of several console waves (`lockstep.rs`): the two host waves of one
     /// console wave meet each other at its exchanges and LDS writes, not the whole group
@@ -1214,7 +1216,7 @@ impl<'a> Lower<'a> {
         } else {
             Vec::new()
         };
-        let split = if halves { split_scc(p, &Set::default(), &own) } else { Set::default() };
+        let split = spread_scc(p, own.iter().copied().collect(), |_| false);
         let mut no_barrier = Set::default();
         let (mut mesh_lds, mut mesh_phases) = (Map::default(), Vec::new());
         if let StageIo::Ms(ms) = &x.native.io {
@@ -16366,7 +16368,7 @@ impl<'a> Lower<'a> {
             let uniform = self.uniform_join(b, |_| true);
             let mesh_number = uniform && mesh_branch && {
                 // Each host half can read a different first lane.
-                let split = mesh_split.get_or_insert_with(|| split_scc(p, &Set::default(), &[]));
+                let split = mesh_split.get_or_insert_with(|| split_scc(p, &Set::default()));
                 !split.contains(&phi.value)
                     && high.is_none_or(|h| !split.contains(&h.value))
                     && self.uniform_join(b, |scc| !split.contains(&scc))
@@ -16665,7 +16667,7 @@ pub(crate) fn once_blocks(p: &Program) -> Vec<bool> {
 /// read alike after a barrier ([`barrier_reads`]).
 pub(crate) fn barrier_blocks(p: &Program, st: &Structured) -> Vec<bool> {
     let n = p.blocks.len();
-    let split = split_scc(p, &barrier_reads(p, st), &[]);
+    let split = split_scc(p, &barrier_reads(p, st));
     (0..n)
         .map(|b| {
             if !p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier") {
@@ -16842,16 +16844,24 @@ fn and_exec(inst: &Inst) -> bool {
 
 /// SCC values that can differ between the host waves of one console wave:
 /// those computed from a `v_readfirstlane_b32` result, which each host wave
-/// reads of its own first lane, unless what it reads is one of `alike`, and from `own`, values
-/// each host wave computes for itself.
-fn split_scc(p: &Program, alike: &Set<Value>, own: &[Value]) -> Set<Value> {
+/// reads of its own first lane, unless what it reads is one of `alike`.
+fn split_scc(p: &Program, alike: &Set<Value>) -> Set<Value> {
     let first_lane_apart = |i: &Inst| {
         i.name() == "v_readfirstlane_b32"
             && !matches!(&i.fields, Fields::Valu(v) if matches!(v.src.first(),
                 Some(&Operand::Vector { reg, .. })
                     if i.read(Reg::V(reg)).is_some_and(|x| alike.contains(&x))))
     };
-    let mut from: Set<Value> = own.iter().copied().collect();
+    spread_scc(p, Set::default(), first_lane_apart)
+}
+
+/// The values made from `from` or by an instruction `seed` picks, through any instruction or
+/// join: those of [`split_scc`] (seeds: first-lane reads) or of `Lower::split` (from: SCCs of
+/// whole-wave tests).
+fn spread_scc(p: &Program, mut from: Set<Value>, seed: impl Fn(&Inst) -> bool) -> Set<Value> {
+    if from.is_empty() && !p.blocks.iter().flat_map(|b| &b.insts).any(&seed) {
+        return from;
+    }
     loop {
         let n = from.len();
         for b in &p.blocks {
@@ -16861,7 +16871,7 @@ fn split_scc(p: &Program, alike: &Set<Value>, own: &[Value]) -> Set<Value> {
                 }
             }
             for i in &b.insts {
-                if first_lane_apart(i) || i.reads.iter().any(|r| from.contains(&r.1)) {
+                if seed(i) || i.reads.iter().any(|r| from.contains(&r.1)) {
                     from.extend(i.writes.iter().map(|w| w.1));
                 }
             }
@@ -16878,7 +16888,7 @@ fn split_scc(p: &Program, alike: &Set<Value>, own: &[Value]) -> Set<Value> {
 /// so do its host waves: no SCC from [`split_scc`]).
 pub(crate) fn wave_blocks(p: &Program, st: &Structured) -> Vec<bool> {
     let n = p.blocks.len();
-    let split = split_scc(p, &Set::default(), &[]);
+    let split = split_scc(p, &Set::default());
     let mut once = once_blocks(p);
     for (b, once) in once.iter_mut().enumerate() {
         let mut seen = vec![false; n];

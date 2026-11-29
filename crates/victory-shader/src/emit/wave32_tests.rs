@@ -377,22 +377,30 @@ fn a_test_whether_any_lane_differs_from_the_first_is_each_host_waves() {
 }
 
 #[test]
-fn a_join_after_a_branch_on_a_first_lane_read_is_not_the_waves_one_edge() {
-    // Two console waves (no lockstep). An if/else on SCC leaves a compare's mask in s[6:7] on
-    // one arm and scalar data on the other; after the join the pair is EXEC. On a branch every
-    // console wave takes whole (the group id) both host waves come along the same edge, so the
-    // join holds that edge's number. On a `v_readfirstlane_b32` the host waves can come along
-    // different edges, and that number would mix them (`Lower::uniform_join`): the join is no
-    // longer the wave's one edge, and with data on an arm it is refused.
-    let program = |cmp: u32| {
-        [
+fn a_join_after_a_branch_on_a_whole_wave_test_is_not_the_waves_one_edge() {
+    // Two console waves (no lockstep), no LDS, no barrier. Inside an EXEC branch, an if/else on
+    // SCC leaves a compare's mask in s[6:7] on one arm and scalar data on the other; after the
+    // join the pair is EXEC. On a branch every console wave takes whole (the group id) both host
+    // waves come along the same edge, so the join holds that edge's number. On a
+    // `v_readfirstlane_b32` each host wave takes the way the console wave would have taken with
+    // its own first lane, which the title allows. On a whole-wave test read as data, which each
+    // host wave answers on its own (`Lower::exec_test`), the host waves can come along edges the
+    // console wave never takes, and that number would mix them (`Lower::uniform_join`): the join
+    // is no longer the wave's one edge, and with data on an arm it is refused.
+    let program = |test: &[u32]| {
+        let mut w = vec![
             0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
             0x4A02_02FA,
             0xFF09_1101, // v_add_nc_u32_dpp v1, v1, v1 row_shr:1 bound_ctrl (the console's lanes)
             0x7E10_0280, // v_mov_b32_e32 v8, 0
             0x7E12_0280, // v_mov_b32_e32 v9, 0
             0x7E08_0501, // v_readfirstlane_b32 s4, v1
-            cmp,         // s_cmp_eq_u32 s2, 0 (the group id) or s4, 0
+            0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+            0xBE8E_246A, // s_and_saveexec_b64 s[14:15], vcc
+            skip_execz(11 + test.len() as u32),
+        ];
+        w.extend_from_slice(test);
+        w.extend_from_slice(&[
             0xBF85_0003, // s_cbranch_scc1 else
             0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
             0xBE86_046A, // s_mov_b64 s[6:7], vcc
@@ -406,11 +414,24 @@ fn a_join_after_a_branch_on_a_first_lane_read_is_not_the_waves_one_edge() {
             0xDC70_8000,
             0x007D_0508, // global_store_dword v[8:9], v5, off
             0xBEFE_040A, // s_mov_b64 exec, s[10:11]
+            0xBEFE_040E, // s_mov_b64 exec, s[14:15]
             S_ENDPGM,
-        ]
+        ]);
+        w
     };
-    host32(&program(0xBF06_8002), 128);
-    let r = lowered(&program(0xBF06_8004), 128, false, true);
+    host32(&program(&[0xBF06_8002]), 128); // s_cmp_eq_u32 s2, 0
+    host32(&program(&[0xBF06_8004]), 128); // s_cmp_eq_u32 s4, 0
+    let r = lowered(
+        &program(&[
+            0x7D82_0287, // v_cmp_lt_u32_e32 vcc, 7, v1
+            0x878C_7E6A, // s_and_b64 s[12:13], vcc, exec
+            0x9608_81FD, // s_absdiff_i32 s8, src_scc, 1 (SCC read as data)
+            0xBF06_8008, // s_cmp_eq_u32 s8, 0
+        ]),
+        128,
+        false,
+        true,
+    );
     assert!(
         matches!(&r, Err(crate::ShaderError::Unsupported { what, .. })
             if what.contains("at a join of several edges")),
