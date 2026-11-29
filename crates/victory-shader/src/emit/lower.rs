@@ -2843,6 +2843,21 @@ impl<'a> Lower<'a> {
                 Some(&b) if b == self.cur_ir => self.cur,
                 Some(&b) => self.tail[b].ok_or("SCC written after its use")?,
             };
+            // A test whether any lane differs from the first, in code where the two host waves
+            // of a console wave do not meet (`first_lane_differs`): each host wave's own.
+            if self.halves
+                && !self.x.st.lockstep
+                && self.def_block.get(&v).is_some_and(|&b| !self.once[b])
+                && self.first_lane_differs(lo)
+                && let Some(&m) = self.x.st.masks.get(&lo)
+            {
+                let bit = self.boolean(m, at)?;
+                self.s.flags |= flags::WAVE_OPS;
+                let i1 = self.s.t.i1;
+                let any = Val::Bit(self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1, 113, &[bit]));
+                self.vals.insert(v, any);
+                return Ok(any);
+            }
             let was_ok = self.mask_ok;
             self.mask_ok = true;
             let res = (|| -> Result<V, Why> {
@@ -15654,6 +15669,75 @@ impl<'a> Lower<'a> {
         leaf
     }
 
+    /// Whether mask `lo` is EXEC ANDed with a compare for inequality of a VGPR with what
+    /// `v_readfirstlane_b32` read of it in the same block: the lanes whose value is not the first
+    /// lane's. On a 32-lane host each host wave reads its own first lane (`lower/halves.rs`), so
+    /// whether some lane differs is each host wave's own as well: a ballot of both host waves
+    /// would test each lane against the other host wave's first lane, which the console never
+    /// does. Where the console wave holds one value everywhere, both host waves find none;
+    /// where it does not, a host wave holding one value takes the console's "all the same"
+    /// branch where the console does not (the light-tile programs' test whether a coarse shadow
+    /// is the same everywhere before filtering it).
+    fn first_lane_differs(&self, lo: Value) -> bool {
+        let Some(and) = self.def_inst(lo) else { return false };
+        let Fields::Sop { src, .. } = &and.fields else { return false };
+        let [Operand::Scalar { code: a, .. }, Operand::Scalar { code: b, .. }] = src[..] else {
+            return false;
+        };
+        let m = match (a, b) {
+            (EXEC, m) | (m, EXEC) if m != EXEC => m,
+            _ => return false,
+        };
+        let names = ["v_cmp_neq_f32", "v_cmp_lg_f32", "v_cmp_ne_u32", "v_cmp_ne_i32"];
+        let Some(cmp) = and.read(Reg::S(m)).and_then(|x| self.def_inst(x)) else { return false };
+        let Fields::Valu(c) = &cmp.fields else { return false };
+        if !matches!(and.name(), "s_and_b32" | "s_and_b64") || !names.contains(&cmp.name()) {
+            return false;
+        }
+        let read = |op: &Operand| match *op {
+            Operand::Scalar { code, .. } => cmp.read(Reg::S(code)),
+            Operand::Vector { reg, .. } => cmp.read(Reg::V(reg)),
+            _ => None,
+        };
+        let block = self.def_block.get(&lo);
+        let first = |s: Value, x: Value| {
+            let Some(r) = self.def_inst(s) else { return false };
+            let Fields::Valu(w) = &r.fields else { return false };
+            r.name() == "v_readfirstlane_b32"
+                && self.def_block.get(&s) == block
+                && matches!(w.src[..], [Operand::Vector { reg, .. }]
+                    if r.read(Reg::V(reg)) == Some(x))
+        };
+        match (&c.src[..], c.sdwa, c.dpp, c.neg, c.abs) {
+            ([p, q], None, None, 0, 0) => match (read(p), read(q)) {
+                (Some(s), Some(x)) if matches!(p, Operand::Scalar { .. }) => first(s, x),
+                (Some(x), Some(s)) if matches!(q, Operand::Scalar { .. }) => first(s, x),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The lane bits of the mask `v` copies, back through copies (`s_mov` of any width, a
+    /// swap's last XOR, a spill read back that the structure proved the same on every path),
+    /// where the structure tracks that mask: a copy keeps every bit, whatever lanes run. A
+    /// wave32 program's 64-bit moves save and restore a mask with the dword beside it (around
+    /// a descriptor load into its register), which the structure does not follow.
+    fn copied_mask(&self, v: Value) -> Option<Bool> {
+        let copy = |v: Value| match self.x.st.restored.get(&v) {
+            Some(&s) => Some(s),
+            None => crate::structure::copied(self.def_inst(v)?, v, |x| self.def_inst(x)),
+        };
+        let mut a = v;
+        for _ in 0..16 {
+            a = copy(a)?;
+            if let Some(&m) = self.x.st.masks.get(&a) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
     /// The number `phi` holds when it is [`Self::copy_leaf`]'s value: that value's, or with
     /// console lanes a lane mask's ballot.
     fn copied_number(&mut self, phi: Value) -> Option<V> {
@@ -16384,6 +16468,13 @@ impl<'a> Lower<'a> {
                     // A wave32 program's 64-bit copies and XORs of masks, which the structure
                     // does not follow: the lane's bit of the number they make (`mask_number`),
                     // at a join every lane enters along one edge.
+                    // A copy of a mask the structure tracks (`copied_mask`): its lanes' bits.
+                    (None, Some(Val::Missing(_)))
+                        if high.is_none()
+                            && let Some(m) = self.copied_mask(arg) =>
+                    {
+                        self.boolean(m, qb).map_err(|w| unsupported(offset, w))?
+                    }
                     (None, Some(Val::Missing(_))) if let Some(word) = word64 => {
                         self.lane_bit(qb, word, None)
                     }

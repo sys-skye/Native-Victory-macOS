@@ -3103,6 +3103,50 @@ fn a_pixel_program_parks_data_it_skipped_a_mask_with_and_reads_it_outside_exec()
     }
 }
 
+/// A wave32 pixel program saves EXEC and a compare's mask as a pair (`s_mov_b64`), loads data
+/// over them and restores the pair before a uniform branch's join (as around a descriptor load).
+/// EXEC there is itself a join, so the copies lead to no one mask the structure could name, and
+/// the join was refused as "a value the translation could not make". A copy keeps every bit: the
+/// restored dwords are the lanes' bits of the masks saved. Restored from data, it stays refused.
+#[test]
+fn a_pixel_program_restores_a_mask_saved_by_64_bit_moves_to_its_lanes() {
+    let program = |from: u32| {
+        [
+            0xD404_0005, 0x0002_0300, // v_cmp_gt_f32 s5, v0, v1
+            0x7E00_0500, // v_readfirstlane_b32 s0, v0
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0001, // s_cbranch_scc1 +1
+            0x877E_057E, // s_and_b32 exec_lo, exec_lo, s5 (EXEC a join)
+            0xBE84_037E, // s_mov_b32 s4, exec_lo
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF84_0007, // s_cbranch_scc0 else
+            0xBE86_0404, // s_mov_b64 s[6:7], s[4:5]
+            0xBE84_0487, // s_mov_b64 s[4:5], 7 (a descriptor load's place)
+            0xBE89_3C0A, // s_and_saveexec_b32 s9, s10
+            0x7E04_0205, // v_mov_b32 v2, s5
+            0xBE8B_3D09, // s_or_saveexec_b32 s11, s9
+            0xBE84_0400 | from, // s_mov_b64 s[4:5], s[6:7] (or s[0:1])
+            0xBF82_0001, // s_branch join
+            // else:
+            0x7E06_02F2, // v_mov_b32 v3, 1.0
+            // join:
+            0xD501_0001, 0x0016_0300, // v_cndmask_b32 v1, v0, v1, s5
+            0x7C02_0300, // v_cmp_lt_f32 vcc_lo, v0, v1
+            0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+            0x7E02_0280, // v_mov_b32 v1, 0
+            0x8A7E_7E04, // s_andn2_b32 exec_lo, s4, exec_lo
+            0x7E02_02F2, // v_mov_b32 v1, 1.0
+            0xBEFE_0304, // s_mov_b32 exec_lo, s4
+            0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let ps = |code: &[u32]| lower_ps(code, false, vec![], vec![], 0, 0, vec![], false);
+    ps(&program(6)).unwrap_or_else(|e| panic!("s[6:7]: {e}"));
+    let err = ps(&program(0)).err().expect("restored from data").to_string();
+    assert!(err.contains("lane-mask join"), "{err}");
+}
+
 /// A register pair holds a compare's lane mask, and a uniform branch's taken side loads data
 /// into it and sets a flag mask. The other side clears the flag (`s_mov_b64 0`). After the join,
 /// a compare of the data narrowed by the flag decides EXEC for the read of the data, so no lane

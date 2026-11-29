@@ -331,6 +331,49 @@ fn a_barrier_block_behind_a_first_lane_branch_is_no_exchange_site() {
 }
 
 #[test]
+fn a_test_whether_any_lane_differs_from_the_first_is_each_host_waves() {
+    // Two console waves (no lockstep). Inside an EXEC branch, the lanes compare a value with
+    // what `v_readfirstlane_b32` read of it and skip a store where none differs (SCC of the
+    // compare ANDed with EXEC, read as data by `s_absdiff_i32`). Each host wave reads its own
+    // first lane, so the test is each host wave's (`waveAnyTrue`), with no exchange. Against
+    // another VGPR's first lane the mask is a lane mask like any other, whose test needs both
+    // halves: refused in divergent code.
+    let program = |first: u32| {
+        vec![
+            0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+            0x4A02_02FA,
+            0xFF09_1101, // v_add_nc_u32_dpp v1, v1, v1 row_shr:1 bound_ctrl (the console's lanes)
+            0x7E10_0280, // v_mov_b32_e32 v8, 0
+            0x7E12_0280, // v_mov_b32_e32 v9, 0
+            0x7D82_0085, // v_cmp_lt_u32_e32 vcc, 5, v0
+            0xBE82_246A, // s_and_saveexec_b64 s[2:3], vcc
+            skip_execz(10),
+            first, // s4: a first lane read of v1, or of v0
+            0xD40D_0006,
+            0x0002_0204, // v_cmp_neq_f32 s[6:7], s4, v1
+            0x8786_7E06, // s_and_b64 s[6:7], s[6:7], exec
+            0x9608_81FD, // s_absdiff_i32 s8, src_scc, 1 (SCC read as data)
+            0xD501_0005,
+            0x0019_E408, // v_cndmask_b32 v5, s8, 1.0, s[6:7]
+            skip_scc1(2),
+            0xDC70_8000,
+            0x007D_0508, // global_store_dword v[8:9], v5, off
+            0xBEFE_0402, // s_mov_b64 exec, s[2:3]
+            S_ENDPGM,
+        ]
+    };
+    let l = host32(&program(0x7E08_0501), 128); // v_readfirstlane_b32 s4, v1
+    assert!(!l.exchanges);
+    let r = lowered(&program(0x7E08_0500), 128, false, true); // v_readfirstlane_b32 s4, v0
+    assert!(
+        matches!(&r, Err(crate::ShaderError::Unsupported { what, .. })
+            if *what == lower::DIVERGENT_EXCHANGE),
+        "{:?}",
+        r.as_ref().map(|l| l.exchanges)
+    );
+}
+
+#[test]
 fn a_barrier_block_behind_a_branch_on_an_lds_word_read_after_a_barrier() {
     // Two console waves (no lockstep). After a barrier, every lane reads LDS word 0 and branches
     // on its first lane; the branch skips a block holding a barrier and a lane read across the

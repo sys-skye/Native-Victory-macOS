@@ -682,6 +682,17 @@ The 12 pixel and vertex programs refused per frame in run 67 as "data, on the ho
 translate. Test: `emit::gfx_refusal_tests::a_pixel_program_parks_data_it_skipped_a_mask_with_and_reads_it_outside_exec`
 (refused before; spilled to a VGPR used otherwise too and to a slot; with the else part narrowed
 by another compare, lanes that skipped the then part read the data, and that stays refused).
+A join edge whose value copies a mask the structure tracks is that mask's lanes' bits
+(`Lower::copied_mask`): back through `s_mov` of either width, a swap's last XOR and spills read
+back (`restored`), up to 16 copies. A wave32 pixel program (`89260b638a096d93`, at 0x4344) saves
+a saved EXEC and a compare's mask as one pair (`s_mov_b64 s[74:75], s[84:85]`), loads a
+descriptor over them (`s_load_dwordx8 s[80:87]`) and restores the pair before a uniform branch's
+join. The structure follows such copies only to one leaf (`structure::unchanged`), and EXEC at
+the save is itself a join, so it named no mask, and the join was refused as "a value the
+translation could not make". A copy keeps every bit whatever lanes run, so the restored dword is
+the saved mask. Test:
+`emit::gfx_refusal_tests::a_pixel_program_restores_a_mask_saved_by_64_bit_moves_to_its_lanes`
+(refused before; restored from data, it stays refused).
 
 A join of SGPR data whose every edge brings copies of one value is that value, whatever edges
 the lanes took (`Lower::copy_leaf`, `copied_number`): the copies followed are `s_mov`, a swap's
@@ -1968,6 +1979,22 @@ were refused, so their dispatches were dropped and every count stayed 0.
   without thread counts), `4e2edbd69fe414f1` and `f44473ebe75e0047` now translate and nothing else
   changes; `898d9c1a5605ad81` stays refused, as two LDS writes at computed addresses can run in its
   read's phase.
+- A test whether any lane differs from the first (29 November): the light-tile compute programs
+  `fa229615e5c05580` and `e2a55bc9fd02a4ef` compare a value with what `v_readfirstlane_b32` read
+  of that same VGPR value (`v_cmp_neq_f32`, `lg_f32`, `ne_u32` or `ne_i32`, no modifiers), AND
+  the mask with EXEC and read its SCC as data (`s_mov_b32 s, src_scc`), in code a console wave
+  may run split. Read as a whole-wave mask that SCC needs both host halves, and was refused as "a
+  cross-lane operation between host waves in divergent code". The console's answer is not what
+  each host half can give: a console wave whose upper half alone differs from lane 0 gets 1, a
+  host half compares with its own first lane. Here each host wave's own test is taken
+  (`Lower::first_lane_differs`, `waveAnyTrue` of the lane's bit), no exchange: what the title
+  does with it (the shadow uniformity test of a light tile, taking a per-lane path when the lanes
+  disagree) holds for each half on its own, and a half where all lanes agree with its first lane
+  takes the uniform path with that lane's value. Not in lockstep or blocks every thread runs
+  once, where the exchange is there and gives the console's answer. Both programs translate on
+  the fast path. Test:
+  `wave32_tests::a_test_whether_any_lane_differs_from_the_first_is_each_host_waves`
+  (refused before; against another VGPR's first lane it stays refused).
 
 `VICTORY_TRACE_TARGETS=1` cannot show this: an indirect draw counts as drawn when it is encoded,
 whatever the GPU later reads as its count.
