@@ -1488,6 +1488,23 @@ fn pass_present(resource: This) {
                         top.truncate(12);
                         extra += &format!(" bornids={top:?}");
                     }
+                    // `nanpc` in a compute program: red 1024 + kind, green and blue 1024 + the
+                    // offset's bytes (`Lower::nan_store_pc`), counted by kind and offset.
+                    let mut pcs = std::collections::BTreeMap::<String, usize>::new();
+                    for c in &rgb {
+                        let k = c.map(|v| v - 1024.0);
+                        let whole = k.iter().all(|x| x.fract() == 0.0 && (0.0..256.0).contains(x));
+                        if whole && (1.0..=3.0).contains(&k[0]) {
+                            let at = (k[1] as u32) << 8 | k[2] as u32;
+                            *pcs.entry(format!("{}@{at:#x}", k[0] as u8)).or_default() += 1;
+                        }
+                    }
+                    if !pcs.is_empty() {
+                        let mut top: Vec<_> = pcs.into_iter().collect();
+                        top.sort_by_key(|e| std::cmp::Reverse(e.1));
+                        top.truncate(12);
+                        extra += &format!(" nanpcs={top:?}");
+                    }
                     // A few texels of 32-bit floats (exposure and histogram results): every channel, alpha too.
                     if info.format == 2 && w * h <= 16 {
                         let v: Vec<f32> = raw.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();

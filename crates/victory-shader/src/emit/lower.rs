@@ -15045,6 +15045,41 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// `VICTORY_DEBUG_PS=nanpc:` in a compute program: an image store's texel with a channel that
+    /// is not finite stores the lane's record of where a value last stopped being finite, exact
+    /// in a half-float target: red `1024 + kind` (1 arithmetic, 2 load, 3 constant), green and
+    /// blue `1024 +` the offset's high and low bytes, alpha 2047.
+    fn nan_store_pc(&mut self, inst: &Inst, vals: &mut [V]) {
+        let c = self.cur;
+        let code = match inst.read(Reg::S(crate::ir::NAN_LAST)).map(|v| self.i32_data(v)) {
+            Some(Ok(x)) => x,
+            _ => self.s.m.i32(0),
+        };
+        let exp = self.s.m.i32(0x7f80_0000);
+        let mut bad = self.s.m.bool(false);
+        for &x in vals.iter() {
+            let bits = self.as_int(x);
+            let e = self.s.m.bin(c, Bin::And, bits, exp);
+            let b = self.s.m.cmp(c, pred::EQ, e, exp);
+            bad = self.s.m.bin(c, Bin::Or, bad, b);
+        }
+        let marks: Vec<V> = [16u32, 8, 0]
+            .map(|sh| {
+                let (k, m) = (self.s.m.i32(sh), self.s.m.i32(0xff));
+                let x = self.s.m.bin(c, Bin::LShr, code, k);
+                let x = self.s.m.bin(c, Bin::And, x, m);
+                let f = self.s.m.cast(c, Cast::UiToFp, x, self.s.t.f32);
+                let base = self.s.m.f32(1024.0f32.to_bits());
+                self.s.m.bin(c, Bin::Add, f, base)
+            })
+            .into_iter()
+            .chain([self.s.m.f32(2047.0f32.to_bits())])
+            .collect();
+        for (x, &k) in vals.iter_mut().zip(&marks) {
+            *x = self.s.m.select(c, bad, k, *x);
+        }
+    }
+
     /// `VICTORY_DEBUG_PS=nanborn`: whether a `nan_track` record's last event was a load.
     fn nan_passed(&mut self, code: V) -> V {
         let c = self.cur;
@@ -15061,6 +15096,9 @@ impl<'a> Lower<'a> {
     /// `VICTORY_DEBUG_PS=nanzero`: zeros wherever (as exports do).
     fn nan_store_markers(&mut self, inst: &Inst, vals: &mut [V]) {
         let mode = std::env::var("VICTORY_DEBUG_PS").unwrap_or_default();
+        if mode.starts_with("nanpc:") && self.nan_probe {
+            return self.nan_store_pc(inst, vals);
+        }
         let passed = match mode.as_str() {
             "nanzero" => self.s.m.bool(true),
             m if crate::ir::nan_born(m) && self.nan_probe => {
