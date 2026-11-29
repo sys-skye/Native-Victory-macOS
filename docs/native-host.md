@@ -661,6 +661,27 @@ every lane of the edge is in EXEC). A read in another block counts only where ne
 a cycle. Of the 9,995 dumped pixel programs, 273 more translate (7,606 to 7,879), none regress and
 24 lane-mask joins stay refused (285 before); the vertex corpus is unchanged. Test:
 `emit::gfx_refusal_tests::a_pixel_program_joins_data_an_else_part_clears_with_its_exec`.
+Where that rule cannot see the read (29 November), the edge is followed along its paths
+(`Lower::unneeded_on_paths`): through copies (`s_mov`, a register parked in a VGPR's lane by
+`v_writelane_b32` or in a spill slot, and read back by `v_readlane_b32`) and later joins, with
+what holds in a lane carrying it (each block it reaches, each join edge it goes on by), to reads
+ANDed with an EXEC no such lane is in (or `s_andn2` by one they all are in); a join edge in
+`unneeded_edges` ends that path. The console compiler parks a register it set to 0 in an if's
+then part (data where the whole wave skipped it) and reads it back where the else part is
+skipped, ANDed with the if's EXEC: a lane that skipped the then part and is in that EXEC runs
+the else part, which writes the register anew, so none that reaches the restore is in it. The
+fixpoint loses that, as it weighs the restore's join edge without the path that brought the
+data. Never along an edge back to an earlier block, so each path is one pass through any loop
+and what holds in its lanes holds together (the rule above wants no cycle at all). A join edge
+whose value is, back through such copies and joins, 0 or an edge `unneeded_on_paths` proves, is
+0 or not needed in every lane (`Lower::zero_or_unneeded`), where the parking join was made as
+data. Both are tried before the join's lane function (`structure` "other"), which would make
+the joins in it masks though they hold data there too (a copy of the data read as a float).
+The 12 pixel and vertex programs refused per frame in run 67 as "data, on the host's lanes"
+(`e4e64267ee99da4a`, `2e126169a1ef5435`, `8efb423390afb806`, a loop counter after a loop, ...)
+translate. Test: `emit::gfx_refusal_tests::a_pixel_program_parks_data_it_skipped_a_mask_with_and_reads_it_outside_exec`
+(refused before; spilled to a VGPR used otherwise too and to a slot; with the else part narrowed
+by another compare, lanes that skipped the then part read the data, and that stays refused).
 
 A join of SGPR data whose every edge brings copies of one value is that value, whatever edges
 the lanes took (`Lower::copy_leaf`, `copied_number`): the copies followed are `s_mov`, a swap's

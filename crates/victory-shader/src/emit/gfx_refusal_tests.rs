@@ -3058,6 +3058,51 @@ fn a_pixel_program_joins_data_an_else_part_clears_with_its_exec() {
     assert!(err.contains("data, on the host's lanes"), "{err}");
 }
 
+/// A register holding data is set to 0 in an if's then part, parked in a VGPR's lane at the
+/// join, and read back where the else part is skipped, then ANDed with the if's EXEC. A lane
+/// that skipped the then part and is in that EXEC runs the else part, which writes the register
+/// anew; one that reaches the restore is outside it: no lane needs the data's bit, the others
+/// read 0. Followed along its paths (the spill, the restore, the join after the else part), the
+/// join of the data needs no bit. Parked in a lane of a VGPR used otherwise too (not a slot), or
+/// in a slot. With the else part narrowed by another compare, lanes that skipped the then part
+/// and fail it reach the restore inside that EXEC and read the data: refused.
+#[test]
+fn a_pixel_program_parks_data_it_skipped_a_mask_with_and_reads_it_outside_exec() {
+    let program = |slot: bool, narrow: bool| {
+        [
+            if slot { 0xBF80_0000 } else { 0x7E0A_0280 }, // s_nop, or v_mov_b32 v5, 0
+            0x7E00_0500, // v_readfirstlane_b32 s0, v0
+            0xD404_0001, 0x0002_0300, // v_cmp_gt_f32 s1, v0, v1
+            0xD401_0004, 0x0002_0501, // v_cmp_lt_f32 s4, v1, v2
+            0xBE82_3C01, // s_and_saveexec_b32 s2, s1
+            0xBF88_0001, // s_cbranch_execz skip
+            0xBE80_0380, // s_mov_b32 s0, 0
+            // skip:
+            0xD761_0005, 0x0001_0400, // v_writelane_b32 v5, s0, 2
+            0x8A7E_7E02, // s_andn2_b32 exec_lo, s2, exec_lo
+            if narrow { 0x877E_047E } else { 0xBF80_0000 }, // s_and_b32 exec_lo, exec_lo, s4
+            0xBF88_0004, // s_cbranch_execz restore
+            0xD401_0003, 0x0002_0500, // v_cmp_lt_f32 s3, v0, v2
+            0x8700_7E03, // s_and_b32 s0, s3, exec_lo
+            0xBF82_0002, // s_branch join
+            // restore:
+            0xD760_0000, 0x0001_0505, // v_readlane_b32 s0, v5, 2
+            // join:
+            0xBEFE_0302, // s_mov_b32 exec_lo, s2
+            0x8700_7E00, // s_and_b32 s0, s0, exec_lo
+            0xD501_0001, 0x0002_0300, // v_cndmask_b32 v1, v0, v1, s0
+            0xF800_180F, 0x0101_0101, // exp mrt0 v1, v1, v1, v1 done vm
+            0xBF81_0000, // s_endpgm
+        ]
+    };
+    let ps = |code: &[u32]| lower_ps(code, false, vec![], vec![], 0, 0, vec![], false);
+    for slot in [false, true] {
+        ps(&program(slot, false)).unwrap_or_else(|e| panic!("slot {slot}: {e}"));
+        let err = ps(&program(slot, true)).err().expect("narrowed by s4").to_string();
+        assert!(err.contains("on the host's lanes"), "slot {slot}: {err}");
+    }
+}
+
 /// A register pair holds a compare's lane mask, and a uniform branch's taken side loads data
 /// into it and sets a flag mask. The other side clears the flag (`s_mov_b64 0`). After the join,
 /// a compare of the data narrowed by the flag decides EXEC for the read of the data, so no lane

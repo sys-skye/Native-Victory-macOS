@@ -332,6 +332,8 @@ struct Lower<'a> {
     number_phis: Vec<(V, V, usize, usize)>,
     /// [`Lower::unneeded_edges`], made at the first join that asks.
     unneeded: std::cell::OnceCell<Set<(Value, usize)>>,
+    /// [`Lower::readers`].
+    readers: std::cell::OnceCell<Readers>,
     /// [`Lower::load_use`], made at the first descriptor load read as data.
     load_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
     data_phis: Vec<(V, usize, usize)>,
@@ -727,6 +729,75 @@ fn descriptor_bits(why: Why) -> bool {
     why.starts_with("a descriptor's address or format read as data")
         || why == "a descriptor read only as data"
         || why == "a constant buffer's descriptor read as data"
+}
+
+/// What reading a joined mask keeps: `Some(true)` the lanes of EXEC (an AND, a NAND, or
+/// `s_orn2` by EXEC), `Some(false)` the others (`s_andn2` by EXEC), `None` anything else.
+fn exec_read_keeps(inst: &Inst) -> Option<bool> {
+    let by_exec = matches!(&inst.fields, Fields::Sop { src, .. }
+        if matches!(src.get(1), Some(Operand::Scalar { code: EXEC, .. })));
+    match inst.name() {
+        "s_and_b32" | "s_and_b64" | "s_nand_b32" | "s_nand_b64" => Some(true),
+        "s_orn2_b32" | "s_orn2_b64" if by_exec => Some(true),
+        "s_andn2_b32" | "s_andn2_b64" if by_exec => Some(false),
+        _ => None,
+    }
+}
+
+/// Where a copy takes `v` (an SGPR's value, or with `lane` that lane of a VGPR's):
+/// `Ok(None)` where the instruction does not take it on (it fills that lane anew, or reads
+/// another), `Err` where it is no copy. Copies are `s_mov`s, spills to a lane
+/// (`v_writelane_b32`, or to a slot) and restores from it (`v_readlane_b32`).
+fn copy_of(inst: &Inst, v: Value, lane: Option<u32>) -> Result<Option<(Value, Option<u32>)>, ()> {
+    let lane_of = |op: &Operand| crate::resource::lane_of(*op).ok_or(());
+    match (&inst.fields, inst.name(), lane) {
+        (
+            Fields::Sop { dst: Some(Operand::Scalar { code: d, dwords }), src, .. },
+            "s_mov_b32" | "s_mov_b64" | "v_writelane_b32" | "v_readlane_b32",
+            None,
+        ) => {
+            let &[Operand::Scalar { code: s, dwords: sd }] = &src[..] else { return Err(()) };
+            let j = (0..sd).find(|&j| inst.read(Reg::S(s + j)) == Some(v));
+            let to = j.filter(|_| sd == *dwords).map(|j| d + j).ok_or(())?;
+            let w = inst.write(Reg::S(to)).filter(|_| !matches!(to, EXEC | 127));
+            Ok(Some((w.ok_or(())?, None)))
+        }
+        (Fields::Valu(w), "v_writelane_b32", _) => {
+            let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+                return Err(());
+            };
+            let to = inst.write(Reg::V(reg)).ok_or(())?;
+            match (lane, *value) {
+                (None, Operand::Scalar { code, .. }) if inst.read(Reg::S(code)) == Some(v) => {
+                    Ok(Some((to, Some(lane_of(at)?))))
+                }
+                (Some(l), _) if inst.read(Reg::V(reg)) == Some(v) => {
+                    Ok((lane_of(at)? != l).then_some((to, Some(l))))
+                }
+                _ => Err(()),
+            }
+        }
+        (Fields::Valu(w), "v_readlane_b32", Some(l)) => {
+            let (Some(Operand::Scalar { code, .. }), [Operand::Vector { reg, .. }, at]) =
+                (w.dst, &w.src[..])
+            else {
+                return Err(());
+            };
+            if inst.read(Reg::V(*reg)) != Some(v) {
+                return Err(());
+            }
+            let to = inst.write(Reg::S(code)).ok_or(())?;
+            Ok((lane_of(at)? == l).then_some((to, None)))
+        }
+        _ => Err(()),
+    }
+}
+/// The instructions reading each value (block, instruction), and the joins taking it (block,
+/// phi, edge).
+#[derive(Default)]
+struct Readers {
+    reads: Map<Value, Vec<(usize, usize)>>,
+    uses: Map<Value, Vec<(usize, usize, usize)>>,
 }
 
 fn unsupported(offset: usize, what: Why) -> Stop {
@@ -1206,6 +1277,7 @@ impl<'a> Lower<'a> {
             pending_masks: Vec::new(),
             number_phis: Vec::new(),
             unneeded: std::cell::OnceCell::new(),
+            readers: std::cell::OnceCell::new(),
             load_uses: std::cell::OnceCell::new(),
             data_phis: Vec::new(),
             spill_phis: Map::default(),
@@ -11831,6 +11903,155 @@ impl<'a> Lower<'a> {
         all
     }
 
+    /// [`Readers`] of the program's values, made at the first join that asks.
+    fn readers(&self) -> &Readers {
+        self.readers.get_or_init(|| {
+            let mut all = Readers::default();
+            for (b, blk) in self.x.p.blocks.iter().enumerate() {
+                for (i, inst) in blk.insts.iter().enumerate() {
+                    for r in &inst.reads {
+                        all.reads.entry(r.1).or_default().push((b, i));
+                    }
+                }
+                for (i, phi) in blk.phis.iter().enumerate() {
+                    for (k, &a) in phi.args.iter().enumerate() {
+                        all.uses.entry(a).or_default().push((b, i, k));
+                    }
+                }
+            }
+            all
+        })
+    }
+
+    /// Whether no lane needs what edge `n` brings join `v` of IR block `b`, followed along
+    /// each path with what holds in a lane carrying it (each block it reaches, each later
+    /// join's edge it goes on by): through copies (`s_mov`, a register parked in a VGPR's lane
+    /// and read back elsewhere), to where every lane that holds it is outside the EXEC ANDed
+    /// with it (inside, for an `s_andn2` by EXEC), or no lane holds it. Unlike
+    /// [`Lower::unneeded_edges`] it keeps the path: a lane that skipped a region's then part
+    /// and reaches a read past the else part by its empty skip (its own skip, no else lane) is
+    /// outside that if's EXEC. Never along an edge back to an earlier block: each path is then
+    /// of one pass through any loop, and what holds in its lanes holds together.
+    fn unneeded_on_paths(&self, b: usize, n: usize, v: Value) -> bool {
+        let (p, st) = (self.x.p, self.x.st);
+        let Readers { reads, uses } = self.readers();
+        // An edge back to an earlier block brings the last pass's value: its lanes' facts are
+        // of another pass than those of the reads.
+        if p.blocks[b].preds[n] >= b {
+            return false;
+        }
+        let mut stack = vec![(v, None, self.lane_edge(p.blocks[b].preds[n], b))];
+        let mut steps = 0;
+        while let Some((v, lane, lanes)) = stack.pop() {
+            steps += 1;
+            if steps > 64 {
+                return false;
+            }
+            for &(bb, i) in reads.get(&v).map_or(&[][..], Vec::as_slice) {
+                let inst = &p.blocks[bb].insts[i];
+                let mut here = lanes.clone();
+                here.push((st.reach[bb], true));
+                if !st.bools.meet(&here) {
+                    continue;
+                }
+                match copy_of(inst, v, lane) {
+                    Ok(Some((w, lane))) => {
+                        stack.push((w, lane, here));
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(()) if lane.is_some() => return false,
+                    Err(()) => {}
+                }
+                let Some(keeps_exec) = exec_read_keeps(inst) else { return false };
+                let exec = inst.read(Reg::S(EXEC));
+                let Some(&m) = exec.and_then(|x| st.masks.get(&x)) else { return false };
+                here.push((m, keeps_exec));
+                if st.bools.meet(&here) {
+                    return false;
+                }
+            }
+            for &(e, i, k) in uses.get(&v).map_or(&[][..], Vec::as_slice) {
+                // A join no lane of that edge needs it at (`unneeded_edges`).
+                if lane.is_none() && self.unneeded_edges().contains(&(p.blocks[e].phis[i].value, k))
+                {
+                    continue;
+                }
+                if p.blocks[e].preds[k] >= e {
+                    return false;
+                }
+                let mut here = lanes.clone();
+                here.extend(self.lane_edge(p.blocks[e].preds[k], e));
+                if st.bools.meet(&here) {
+                    stack.push((p.blocks[e].phis[i].value, lane, here));
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether each lane's bit of `v` (an SGPR's value, or with `lane` that lane of a VGPR's)
+    /// is 0 or not needed: back through copies (`s_mov`, a VGPR lane's spill and restore) and
+    /// joins, each value it can be is 0, or comes in on an edge of a join whose value no lane
+    /// of that edge needs ([`Lower::unneeded_on_paths`]). A join of a register the console
+    /// compiler parks a compare's mask in on one path and reuses for data on another (a value
+    /// it skipped the mask's region with) is then 0 for every lane that reads it. Joins seen
+    /// twice are not followed again: a cycle is not one.
+    fn zero_or_unneeded(&self, v: Value, lane: Option<u32>, seen: &mut Vec<Value>) -> bool {
+        let p = self.x.p;
+        if seen.len() > 32 || seen.contains(&v) {
+            return false;
+        }
+        seen.push(v);
+        if let Some(&(c, i)) = self.phi_at.get(&v) {
+            let phi = &p.blocks[c].phis[i];
+            return phi.args.iter().enumerate().all(|(k, &a)| {
+                self.zero_or_unneeded(a, lane, seen)
+                    || lane.is_none() && self.unneeded_on_paths(c, k, v)
+            });
+        }
+        let Some(inst) = self.def_inst(v) else { return false };
+        let lane_of = |op: &Operand| crate::resource::lane_of(*op);
+        match (&inst.fields, inst.name(), lane) {
+            (
+                Fields::Sop { dst: Some(Operand::Scalar { code: d, dwords }), src, .. },
+                "s_mov_b32" | "s_mov_b64" | "v_writelane_b32" | "v_readlane_b32",
+                None,
+            ) => match src[..] {
+                [Operand::Scalar { code: s, dwords: sd }] if sd == *dwords => (0..sd)
+                    .find(|&j| inst.write(Reg::S(d + j)) == Some(v))
+                    .and_then(|j| inst.read(Reg::S(s + j)))
+                    .is_some_and(|x| self.zero_or_unneeded(x, None, seen)),
+                [x] => scalar_constant(x) == Some(0),
+                _ => false,
+            },
+            (Fields::Valu(w), "v_readlane_b32", None) => match &w.src[..] {
+                [Operand::Vector { reg, .. }, at] => inst
+                    .read(Reg::V(*reg))
+                    .zip(lane_of(at))
+                    .is_some_and(|(x, l)| self.zero_or_unneeded(x, Some(l), seen)),
+                _ => false,
+            },
+            (Fields::Valu(w), "v_writelane_b32", Some(l)) => {
+                let (Some(Operand::Vector { reg, .. }), [value, at]) = (w.dst, &w.src[..]) else {
+                    return false;
+                };
+                if lane_of(at) != Some(l) {
+                    return inst
+                        .read(Reg::V(reg))
+                        .is_some_and(|x| self.zero_or_unneeded(x, Some(l), seen));
+                }
+                match *value {
+                    Operand::Scalar { code, .. } => inst
+                        .read(Reg::S(code))
+                        .is_some_and(|x| self.zero_or_unneeded(x, None, seen)),
+                    x => scalar_constant(x) == Some(0),
+                }
+            }
+            _ => false,
+        }
+    }
+
     /// Every (join value, edge) whose incoming value no lane of that edge sees, as the greatest
     /// fixpoint: each instruction reading the join is an AND or NAND with EXEC (or an `s_orn2`
     /// by EXEC) with no lane of the edge in that EXEC as the edge brings it, or an `s_andn2` by
@@ -11842,36 +12063,14 @@ impl<'a> Lower<'a> {
     fn unneeded_edges(&self) -> &Set<(Value, usize)> {
         self.unneeded.get_or_init(|| {
             let (p, st) = (self.x.p, self.x.st);
-            let mut reads: Map<Value, Vec<(usize, usize)>> = Map::default();
-            let mut uses: Map<Value, Vec<(usize, usize, usize)>> = Map::default();
-            for (b, blk) in p.blocks.iter().enumerate() {
-                for (i, inst) in blk.insts.iter().enumerate() {
-                    for r in &inst.reads {
-                        reads.entry(r.1).or_default().push((b, i));
-                    }
-                }
-                for (i, phi) in blk.phis.iter().enumerate() {
-                    for (k, &a) in phi.args.iter().enumerate() {
-                        uses.entry(a).or_default().push((b, i, k));
-                    }
-                }
-            }
+            let Readers { reads, uses } = self.readers();
             let mut cycle_cache: Vec<Option<bool>> = vec![None; p.blocks.len()];
             let mut on_cycle = |x: usize| -> bool {
                 *cycle_cache[x].get_or_insert_with(|| self.on_cycle(x))
             };
             // What reading a joined mask keeps: `Some(true)` the lanes of EXEC (an AND, a NAND, or
             // `s_orn2` by EXEC), `Some(false)` the others (`s_andn2` by EXEC), `None` anything else.
-            let keeps_exec_read = |inst: &Inst| -> Option<bool> {
-                let by_exec = matches!(&inst.fields, Fields::Sop { src, .. }
-                    if matches!(src.get(1), Some(Operand::Scalar { code: EXEC, .. })));
-                match inst.name() {
-                    "s_and_b32" | "s_and_b64" | "s_nand_b32" | "s_nand_b64" => Some(true),
-                    "s_orn2_b32" | "s_orn2_b64" if by_exec => Some(true),
-                    "s_andn2_b32" | "s_andn2_b64" if by_exec => Some(false),
-                    _ => None,
-                }
-            };
+            let keeps_exec_read = exec_read_keeps;
             // Whether the edge from `q` into `b` is the one a `s_cbranch_execz` takes
             // (`s_cmp_eq_u64 exec, 0` and `s_cbranch_scc1` in the IR) with `exec` the EXEC it
             // tests: that edge brings it empty.
@@ -16131,6 +16330,17 @@ impl<'a> Lower<'a> {
                     (None, _)
                         if self.dead_on_edge(b, n, phi.reg)
                             && high.is_none_or(|h| self.dead_on_edge(b, n, h.reg)) =>
+                    {
+                        self.s.m.bool(false)
+                    }
+                    // Data no lane needs, followed along its paths (`unneeded_on_paths`), or
+                    // made of zeros and such data (`zero_or_unneeded`): before a lane function
+                    // of other joins, which would make those (data there too) masks.
+                    (None, Some(Val::I32(_)) | Some(Val::Missing(_)))
+                        if [Some(phi), high].into_iter().flatten().all(|h| {
+                            self.unneeded_on_paths(b, n, h.value)
+                                || self.zero_or_unneeded(h.args[n], None, &mut Vec::new())
+                        }) =>
                     {
                         self.s.m.bool(false)
                     }
