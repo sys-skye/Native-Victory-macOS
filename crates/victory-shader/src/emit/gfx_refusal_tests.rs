@@ -3924,6 +3924,30 @@ fn a_bitreplicated_constant_exec_reads_as_its_lanes() {
     }
 }
 
+/// A wave64 program writes EXEC half by half from packed constants (`s_pack_ll_b32_b16`: lanes
+/// 0 and 16 of each 32, as the console compiler's mip downsamples narrow EXEC level by level),
+/// copies it and stores the copy's low dword as data: `0x00010001`. The mask was taken for one
+/// whose lanes depend on its own value (a downsample compute's stores).
+const PACKED_EXEC: &[u32] = &[
+    0xBE86_047E, // s_mov_b64 s[6:7], exec
+    0x997E_8181, // s_pack_ll_b32_b16 exec_lo, 1, 1
+    0x997F_8181, // s_pack_ll_b32_b16 exec_hi, 1, 1
+    0xBE88_047E, // s_mov_b64 s[8:9], exec
+    0xBEFE_0406, // s_mov_b64 exec, s[6:7]
+    0x7E04_0208, // v_mov_b32 v2, s8
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_packed_constant_exec_reads_as_its_lanes() {
+    if let Err(e) = emit_wave64_cs(PACKED_EXEC, 64, false) {
+        panic!("{e}");
+    }
+}
+
 #[test]
 fn a_join_of_swapped_copies_of_one_value_is_that_value() {
     if let Err(e) = emit_cs(SWAPPED_COPIES, 32, false, false, false) {

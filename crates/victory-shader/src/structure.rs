@@ -1211,6 +1211,36 @@ impl<'a> Lanes<'a> {
                         {
                             return Some(u32::MAX);
                         }
+                        // Two constant halves packed (RDNA2 ISA `S_PACK_{LL,LH,HH}_B32_B16`):
+                        // the console compiler writes a downsample's EXEC half by half this way
+                        // (`s_pack_ll_b32_b16 exec_lo, 1, 1`).
+                        (
+                            name @ ("s_pack_ll_b32_b16" | "s_pack_lh_b32_b16"
+                            | "s_pack_hh_b32_b16"),
+                            [a, c],
+                        ) => {
+                            let known = |o: &Operand| match self.half_op(inst, o) {
+                                Some(HalfOp::Const(x)) => Some(x),
+                                _ => None,
+                            };
+                            let (a, c) = (known(a)?, known(c)?);
+                            let (lo, hi) = match name {
+                                "s_pack_ll_b32_b16" => (a & 0xFFFF, c & 0xFFFF),
+                                "s_pack_lh_b32_b16" => (a & 0xFFFF, c >> 16),
+                                _ => (a >> 16, c >> 16),
+                            };
+                            return Some(lo | hi << 16);
+                        }
+                        // Each bit of a constant doubled (`S_BITREPLICATE_B64_B32`); of the pair,
+                        // this value's half.
+                        ("s_bitreplicate_b64_b32", [a]) => {
+                            let x = Self::half_const(a)?;
+                            let m = (0..32)
+                                .filter(|i| x >> i & 1 != 0)
+                                .fold(0u64, |m, i| m | 3 << (2 * i));
+                            let high = inst.writes.iter().position(|&(_, x)| x == v)? == 1;
+                            return Some((m >> (32 * u8::from(high))) as u32);
+                        }
                         _ => {}
                     }
                 }

@@ -744,6 +744,17 @@ compute `9c1d85b1e2db3c59` (664 dropped dispatches in run 65) elects one lane fo
 such a prefix sum and reads the EXEC there. Exact (RDNA2 ISA: bit `i` of the source to bits `2i`
 and `2i + 1`). Test: `gfx_refusal_tests::a_bitreplicated_constant_exec_reads_as_its_lanes`.
 
+The structure pass knows such constants too (`Structurer::const32`, 29 November): an
+`s_bitreplicate_b64_b32` of a constant (each dword of the pair its half) and an
+`s_pack_{ll,lh,hh}_b32_b16` of two known halves are `Atom::Constant` masks. The console
+compiler's mip downsamples narrow EXEC level by level with `s_bitreplicate_b64_b32 exec,
+0x03030303`, then `0x01010101`, then `s_pack_ll_b32_b16 exec_lo, 1, 1` and `exec_hi` (lanes 0 and
+16 of each 32). EXEC written by the packs was a mask the pass could not see into, whose lanes the
+lowering took from its own number ("a lane mask whose lanes depend on its own value": compute
+`20db23d0b37f4e9e`, refused in run 71). Exact (RDNA2 ISA: `S_PACK_LL_B32_B16` puts S0's low half
+low and S1's high, `LH` S1's high half high, `HH` both high halves). Test:
+`gfx_refusal_tests::a_packed_constant_exec_reads_as_its_lanes`.
+
 In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
 vector compare result. At the join each mesh thread uses its group index modulo the console
 wave size to read its bit. Wave64 takes lanes 32–63 from the high dword on the same edge.
