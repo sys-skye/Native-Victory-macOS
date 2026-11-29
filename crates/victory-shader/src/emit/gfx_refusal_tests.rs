@@ -3236,12 +3236,24 @@ fn emit_cs(
     wave64: bool,
     lockstep: bool,
 ) -> Result<super::HostShader, ShaderError> {
+    emit_cs_in(words, threads, lds, wave64, lockstep, (vec![root_const(0, 5)], vec![]))
+}
+
+/// [`emit_cs`] with its root parameters and used resources.
+fn emit_cs_in(
+    words: &[u32],
+    threads: u32,
+    lds: bool,
+    wave64: bool,
+    lockstep: bool,
+    (layout, used): (Vec<RootParam>, Vec<UsedResource>),
+) -> Result<super::HostShader, ShaderError> {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64,
         vgprs: 16,
-        layout: vec![root_const(0, 5)],
-        used: vec![],
+        layout,
+        used,
         io: StageIo::Cs(ComputeIo { rsrc2: u32::from(lds) << 15 | 5 << 1, threads: [threads, 1, 1] }),
         code: bytes_of(words),
     };
@@ -3704,6 +3716,56 @@ const MIXED_SWAP: &[u32] = &[
 fn a_swap_of_a_mask_beside_data_keeps_the_data() {
     if let Err(e) = emit_cs(MIXED_SWAP, 64, false, false, false) {
         panic!("{e}");
+    }
+}
+
+/// A 32-lane program swaps a compare's mask (`s12`) with a UAV descriptor's dword 0 (`s8`) by
+/// three XORs, behind a branch of the lanes below 8, and stores the mask as data. The mask holds
+/// lanes the branch leaves, so its number is the scalar operation on its operands' numbers, and
+/// the descriptor's address has none; but the swap's last XOR is a copy of the mask, whose number
+/// it is. It was refused for the descriptor's address read as data (two tiled lighting programs
+/// rotating masks through descriptor registers were refused at a join that needed the number).
+const MASK_SWAPPED_WITH_A_DESCRIPTOR: &[u32] = &[
+    0xBE85_0380, // s_mov_b32 s5, 0
+    0xF408_0202,
+    0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+    0xD4C4_000C,
+    0x0002_0090, // v_cmp_gt_u32 s12, 16, v0
+    0x3402_0082, // v_lshlrev_b32 v1, 2, v0
+    0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    0xE070_1000,
+    0x8002_0101, // buffer_store_dword v1, v1, s[8:11], 0 offen
+    0x7D88_0088, // v_cmp_gt_u32 vcc_lo, 8, v0
+    0xBE86_3C6A, // s_and_saveexec_b32 s6, vcc_lo
+    0x890C_080C, // s_xor_b32 s12, s12, s8
+    0x8908_080C, // s_xor_b32 s8, s12, s8
+    0x890C_080C, // s_xor_b32 s12, s12, s8 (s8 the mask, s12 the address)
+    0x7E04_0208, // v_mov_b32 v2, s8
+    0xDC70_8000,
+    0x0002_0201, // global_store_dword v1, v2, s[2:3]
+    0x887E_067E, // s_or_b32 exec_lo, exec_lo, s6
+    0xBF81_0000, // s_endpgm
+];
+
+#[test]
+fn a_mask_swapped_with_a_descriptor_keeps_its_number() {
+    let uav = UsedResource {
+        kind: ResourceType::Uav,
+        root: RootType::Table,
+        table_offset_dwords: 0,
+        lower_bound: 0,
+        stride: 0,
+        dwords: 4,
+        user_data: 4,
+        slot: 4,
+    };
+    let table = RootParam { root: RootType::Table, user_data: 4, slot: 4, ..root_const(4, 1) };
+    let roots = || (vec![root_const(0, 4), table], vec![uav]);
+    for (threads, lockstep) in [(64, false), (32, true)] {
+        let words = MASK_SWAPPED_WITH_A_DESCRIPTOR;
+        if let Err(e) = emit_cs_in(words, threads, false, false, lockstep, roots()) {
+            panic!("{threads} lanes: {e}");
+        }
     }
 }
 

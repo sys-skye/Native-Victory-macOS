@@ -3146,6 +3146,19 @@ impl<'a> Lower<'a> {
                 };
                 Ok(l.s.m.i32(x))
             };
+            // A swap's middle or last XOR is a copy of what it XORs back out
+            // (`structure::xored_back`), whatever the other operand holds (the
+            // compiler rotates masks through registers holding descriptors).
+            if op == "xor" && save.is_none() {
+                let back = |h: u8| crate::structure::xored_back(inst, h, |v| self.def_inst(v));
+                if wave64 {
+                    if let (Some(a), Some(c)) = (back(0), back(1)) {
+                        return Ok((self.i32_of(a)?, self.i32_of(c)?));
+                    }
+                } else if let Some(a) = back(u8::from(pair_high)) {
+                    return Ok((self.i32_of(a)?, self.s.m.i32(0)));
+                }
+            }
             if narrow {
                 let h = u8::from(pair_high);
                 let a = word(self, 0, h)?;

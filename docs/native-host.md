@@ -692,6 +692,18 @@ This follows from the instructions alone (an XOR swap moves every bit of each dw
 SCC has no value, as for any mask operation. Test:
 `gfx_refusal_tests::a_swap_of_a_mask_beside_data_keeps_the_data` (refused before).
 
+The number of a mask written by a swap's middle or last XOR (a mask holding lanes the block's
+EXEC leaves, so no ballot there gives it) is now the number of the value the XOR gives back
+(`Lower::mask_number`, `structure::xored_back`), whatever the other operand holds. Before, it was
+the XOR of both operands' numbers, and the compiler rotates masks through registers that hold
+descriptors, whose address dwords have no host value. That is exact: `x ^ (x ^ a)` is `a` in every
+bit. The last two tiled lighting programs of run 65 (`e89ee888a2714590`, `deeed4b10f111764`) were
+refused at a loop's mask join that needed such a number ("a lane-mask join of an untracked mask:
+a value the translation could not make"); with the swap rule above, all 18 lighting programs
+writing the 1280×720 format 26 target translate. Test:
+`gfx_refusal_tests::a_mask_swapped_with_a_descriptor_keeps_its_number` (32 lanes in lockstep and
+64 on the fast path; refused before for the descriptor's address read as data).
+
 In a mesh shader, a uniform branch can skip a block that replaces a scalar mask with a
 vector compare result. At the join each mesh thread uses its group index modulo the console
 wave size to read its bit. Wave64 takes lanes 32–63 from the high dword on the same edge.
