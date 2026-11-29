@@ -335,7 +335,7 @@ struct Lower<'a> {
     /// [`Lower::readers`].
     readers: std::cell::OnceCell<Readers>,
     /// [`Lower::load_use`], made at the first descriptor load read as data.
-    load_uses: std::cell::OnceCell<Map<Site, (Site, u8)>>,
+    load_uses: std::cell::OnceCell<Map<Site, Vec<(Site, u8)>>>,
     data_phis: Vec<(V, usize, usize)>,
     /// [`Lower::spill_slot`]: the phi made for lane `.1` of VGPR phi `.0`, and those whose
     /// incoming values are still to fill (block, phi index, lane).
@@ -7073,24 +7073,28 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// Where the program uses the descriptor that load `site` reads, and the load's first
-    /// dword of it: the first resource descriptor (in their order) with that load among its
-    /// sources. One table for all loads: searching every descriptor's sources for each load
-    /// read as data, and again for each load of the same address, took a pixel shader with
-    /// some hundreds of each tens of seconds.
-    fn load_use(&self, site: Site) -> Option<(Site, u8)> {
+    /// Where the program uses the descriptors that load `site` reads, and the load's first
+    /// dword of each: per first dword, the first resource descriptor (in their order) with that
+    /// load among its sources (an `s_load_dwordx16` holds two image descriptors). One table for
+    /// all loads: searching every descriptor's sources for each load read as data, and again
+    /// for each load of the same address, took a pixel shader with some hundreds of each tens
+    /// of seconds.
+    fn load_use(&self, site: Site) -> Vec<(Site, u8)> {
         let uses = self.load_uses.get_or_init(|| {
-            let mut uses = Map::default();
+            let mut uses: Map<Site, Vec<(Site, u8)>> = Map::default();
             for d in self.x.res.descriptors.iter().filter(|d| d.role == Role::Resource) {
                 for l in d.source.leaves() {
                     if let Source::Loaded { load, first } = *l {
-                        uses.entry(load).or_insert((d.site, first));
+                        let at = uses.entry(load).or_default();
+                        if !at.iter().any(|u| u.1 == first) {
+                            at.push((d.site, first));
+                        }
                     }
                 }
             }
             uses
         });
-        uses.get(&site).copied()
+        uses.get(&site).cloned().unwrap_or_default()
     }
 
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
@@ -7156,17 +7160,69 @@ impl<'a> Lower<'a> {
                         && a.dynamic.and_then(lane_source) == b.dynamic.and_then(lane_source))
         };
         let address = self.scalar.get(&site);
-        let use_at = use_of(site).or_else(|| {
-            self.x
+        let mut uses = use_of(site);
+        if uses.is_empty() {
+            uses = self
+                .x
                 .res
                 .scalar
                 .iter()
                 .filter(|&(s, a)| *s != site && address.is_some_and(|b| same(a, b)))
-                .find_map(|&(s, _)| use_of(s))
-        });
-        let Some((at, first)) = use_at else {
+                .map(|&(s, _)| use_of(s))
+                .find(|u| !u.is_empty())
+                .unwrap_or_default();
+        }
+        if uses.is_empty() {
             return self.view_addresses(inst, site, code, count);
-        };
+        }
+        // Each descriptor's rebuilt fields, by its first dword in the load.
+        let mut fields = Vec::new();
+        for &(at, first) in &uses {
+            fields.push((first, self.descriptor_fields(site, at, first)?));
+        }
+        for k in 0..count {
+            // The descriptor this dword is of: the last one starting at or before it.
+            let of = fields.iter().filter(|f| u32::from(f.0) <= k).max_by_key(|f| f.0);
+            let (rel, image, words) = match of {
+                Some((first, (image, words))) => (k - u32::from(*first), *image, &words[..]),
+                None => (u32::MAX, false, &[][..]),
+            };
+            match words.iter().find(|w| w.0 == rel) {
+                Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
+                // shortcut: an image's dwords 5 to 7 (array pitch, metadata address and
+                // compression) read 0. The console compiler parks live values in descriptor
+                // registers and copies them back, so these dwords reach joins and copies on
+                // paths that never use them; no host view has them.
+                None if image && (5..=7).contains(&rel) => {
+                    let zero = self.s.m.i32(0);
+                    self.write(inst, Reg::S(code + k as u8), zero, None);
+                }
+                None => {
+                    let why = match (image, rel) {
+                        (false, 0) => BUFFER_ADDRESS,
+                        (false, 1) => BUFFER_DWORD1,
+                        (false, 3) => BUFFER_FORMAT,
+                        (true, 0) => IMAGE_ADDRESS,
+                        _ => OUTSIDE,
+                    };
+                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
+                        self.vals.insert(v, Val::Missing(why));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The fields [`Self::descriptor_data`] rebuilds of the descriptor the program uses at `at`,
+    /// whose first dword is dword `first` of load `site`: whether it is an image's, and its
+    /// dwords (relative to its first) with host values.
+    fn descriptor_fields(
+        &mut self,
+        site: Site,
+        at: Site,
+        first: u8,
+    ) -> Result<(bool, Vec<(u32, V)>), Why> {
         let src = Source::Loaded { load: site, first };
         let used = self.used_kind(&src);
         let ui: &Inst = &self.x.p.blocks[at.0].insts[at.1];
@@ -7290,33 +7346,7 @@ impl<'a> Lower<'a> {
             }
             None => vec![(2, field(self, 0))],
         };
-        for k in 0..count {
-            let rel = k.wrapping_sub(u32::from(first));
-            match words.iter().find(|w| w.0 == rel) {
-                Some(&(_, x)) => self.write(inst, Reg::S(code + k as u8), x, None),
-                // shortcut: an image's dwords 5 to 7 (array pitch, metadata address and
-                // compression) read 0. The console compiler parks live values in descriptor
-                // registers and copies them back, so these dwords reach joins and copies on
-                // paths that never use them; no host view has them.
-                None if image.is_some() && (5..=7).contains(&rel) => {
-                    let zero = self.s.m.i32(0);
-                    self.write(inst, Reg::S(code + k as u8), zero, None);
-                }
-                None => {
-                    let why = match (image.is_some(), rel) {
-                        (false, 0) => BUFFER_ADDRESS,
-                        (false, 1) => BUFFER_DWORD1,
-                        (false, 3) => BUFFER_FORMAT,
-                        (true, 0) => IMAGE_ADDRESS,
-                        _ => OUTSIDE,
-                    };
-                    if let Some(v) = inst.write(Reg::S(code + k as u8)) {
-                        self.vals.insert(v, Val::Missing(why));
-                    }
-                }
-            }
-        }
-        Ok(())
+        Ok((image.is_some(), words))
     }
 
     /// `s_load_dword*` from the root signature's memory: user-data dwords.
@@ -17444,6 +17474,39 @@ mod tests {
                 range(ResourceType::Sampler, 1, 1),
             ],
         )
+    }
+
+    #[test]
+    fn two_image_descriptors_in_one_load_both_give_their_sizes() {
+        // One `s_load_dwordx16` of a table's two 2D images: the first is read, the second
+        // written, and the second's dword 2 (its width and height bits) is read as data.
+        let words = [
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF410_0202,
+            0xFA00_0000, // s_load_dwordx16 s[8:23], s[4:5], null
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xF000_1F08,
+            0x0002_0200, // image_load v[2:5], v[0:1], s[8:15] dmask:0xf dim:2D unorm
+            0xBF8C_3F70, // s_waitcnt vmcnt(0)
+            0x7E04_0212, // v_mov_b32 v2, s18
+            0xF020_1F08,
+            0x0004_0200, // image_store v[2:5], v[0:1], s[16:23] dmask:0xf dim:2D unorm
+            S_ENDPGM,
+        ];
+        let layout = vec![root(RootType::Table, 0, 0)];
+        let image = |kind, table_offset_dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        };
+        let used = vec![image(ResourceType::Srv, 0), image(ResourceType::Uav, 8)];
+        lower_with(&words, layout, used).unwrap();
     }
 
     #[test]

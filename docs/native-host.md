@@ -2237,6 +2237,14 @@ native Metal host serves view addresses (see "View addresses on the native host"
 title's pieces, the host's options. The story-load log of issue #110 (Series S) has three
 compute programs refused with the old message.
 
+One load can hold several descriptors: an `s_load_dwordx16` of two image descriptors, whose
+sizes a 3D-texture copy (compute `7b38de487d3fa16a`) computes from the second's dwords 1-5. Only
+the first descriptor using the load was rebuilt (`load_use`), so the second's dwords were "a
+dword outside the descriptor". Now every descriptor using the load is, each at its own first
+dword (`Lower::descriptor_fields`), and a dword belongs to the last descriptor starting at or
+before it (29 November). Test:
+`emit::lower::tests::two_image_descriptors_in_one_load_both_give_their_sizes`.
+
 Most pixel programs refused with these reasons (and with "a descriptor read only as data") read no
 descriptor word at all (27 November, offline corpus). The console compiler reuses a register that
 last held a descriptor dword (often a sampler's, loaded from the sampler heap) for a constant it
